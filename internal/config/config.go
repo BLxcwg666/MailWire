@@ -117,7 +117,10 @@ func Load(path string) (*Config, error) {
 	}
 
 	if !filepath.IsAbs(cfg.DataDir) {
-		cfg.DataDir = filepath.Clean(filepath.Join(filepath.Dir(path), "..", cfg.DataDir))
+		cfg.DataDir, err = filepath.Abs(cfg.DataDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve data_dir %q: %w", cfg.DataDir, err)
+		}
 	}
 
 	return &cfg, nil

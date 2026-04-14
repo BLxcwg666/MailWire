@@ -22,15 +22,24 @@ type Bot struct {
 }
 
 type Update struct {
-	UpdateID int64    `json:"update_id"`
-	Message  *Message `json:"message"`
+	UpdateID      int64          `json:"update_id"`
+	Message       *Message       `json:"message"`
+	CallbackQuery *CallbackQuery `json:"callback_query"`
 }
 
 type Message struct {
-	MessageID int64  `json:"message_id"`
-	Text      string `json:"text"`
-	Chat      Chat   `json:"chat"`
-	From      *User  `json:"from"`
+	MessageID      int64    `json:"message_id"`
+	Text           string   `json:"text"`
+	Chat           Chat     `json:"chat"`
+	From           *User    `json:"from"`
+	ReplyToMessage *Message `json:"reply_to_message"`
+}
+
+type CallbackQuery struct {
+	ID      string   `json:"id"`
+	From    *User    `json:"from"`
+	Message *Message `json:"message"`
+	Data    string   `json:"data"`
 }
 
 type Chat struct {
@@ -46,6 +55,15 @@ type apiResponse[T any] struct {
 	OK          bool   `json:"ok"`
 	Result      T      `json:"result"`
 	Description string `json:"description"`
+}
+
+type InlineKeyboardMarkup struct {
+	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
+}
+
+type InlineKeyboardButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data,omitempty"`
 }
 
 func New(token string, allowed []int64, logger *zap.Logger) *Bot {
@@ -104,16 +122,100 @@ func (b *Bot) GetUpdates(ctx context.Context, offset int64, timeout time.Duratio
 }
 
 func (b *Bot) SendMessage(ctx context.Context, chatID int64, text string) error {
-	payload := map[string]interface{}{
-		"chat_id": chatID,
-		"text":    text,
+	_, err := b.sendMessage(ctx, chatID, text, "", nil)
+	return err
+}
+
+func (b *Bot) SendHTMLMessage(ctx context.Context, chatID int64, html string) error {
+	_, err := b.sendMessage(ctx, chatID, html, "HTML", nil)
+	return err
+}
+
+func (b *Bot) SendHTMLMessageResult(ctx context.Context, chatID int64, html string) (Message, error) {
+	return b.sendMessage(ctx, chatID, html, "HTML", nil)
+}
+
+func (b *Bot) SendHTMLMessageWithButton(ctx context.Context, chatID int64, html string, buttonText string, callbackData string) error {
+	_, err := b.SendHTMLMessageWithButtonResult(ctx, chatID, html, buttonText, callbackData)
+	return err
+}
+
+func (b *Bot) SendHTMLMessageWithButtonResult(ctx context.Context, chatID int64, html string, buttonText string, callbackData string) (Message, error) {
+	markup := &InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{{{
+			Text:         buttonText,
+			CallbackData: callbackData,
+		}}},
 	}
+	return b.sendMessage(ctx, chatID, html, "HTML", markup)
+}
+
+func (b *Bot) EditHTMLMessage(ctx context.Context, chatID int64, messageID int64, html string) error {
+	return b.editHTMLMessage(ctx, chatID, messageID, html, nil)
+}
+
+func (b *Bot) EditHTMLMessageWithButton(ctx context.Context, chatID int64, messageID int64, html string, buttonText string, callbackData string) error {
+	markup := &InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{{{
+			Text:         buttonText,
+			CallbackData: callbackData,
+		}}},
+	}
+	return b.editHTMLMessage(ctx, chatID, messageID, html, markup)
+}
+
+func (b *Bot) editHTMLMessage(ctx context.Context, chatID int64, messageID int64, html string, replyMarkup *InlineKeyboardMarkup) error {
+	payload := map[string]interface{}{
+		"chat_id":                  chatID,
+		"message_id":               messageID,
+		"text":                     html,
+		"parse_mode":               "HTML",
+		"disable_web_page_preview": true,
+	}
+	if replyMarkup != nil {
+		payload["reply_markup"] = replyMarkup
+	}
+	return b.call(ctx, "editMessageText", payload)
+}
+
+func (b *Bot) AnswerCallbackQuery(ctx context.Context, callbackQueryID string, text string) error {
+	payload := map[string]interface{}{
+		"callback_query_id": callbackQueryID,
+	}
+	if text != "" {
+		payload["text"] = text
+	}
+	return b.call(ctx, "answerCallbackQuery", payload)
+}
+
+func (b *Bot) sendMessage(ctx context.Context, chatID int64, text string, parseMode string, replyMarkup *InlineKeyboardMarkup) (Message, error) {
+	payload := map[string]interface{}{
+		"chat_id":                  chatID,
+		"text":                     text,
+		"disable_web_page_preview": true,
+	}
+	if parseMode != "" {
+		payload["parse_mode"] = parseMode
+	}
+	if replyMarkup != nil {
+		payload["reply_markup"] = replyMarkup
+	}
+	var message Message
+	err := b.callResult(ctx, "sendMessage", payload, &message)
+	return message, err
+}
+
+func (b *Bot) call(ctx context.Context, method string, payload map[string]interface{}) error {
+	return b.callResult(ctx, method, payload, nil)
+}
+
+func (b *Bot) callResult(ctx context.Context, method string, payload map[string]interface{}, out interface{}) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.apiURL("sendMessage"), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.apiURL(method), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -135,7 +237,12 @@ func (b *Bot) SendMessage(ctx context.Context, chatID int64, text string) error 
 		return err
 	}
 	if !payloadResp.OK {
-		return fmt.Errorf("telegram sendMessage failed: %s", payloadResp.Description)
+		return fmt.Errorf("telegram %s failed: %s", method, payloadResp.Description)
+	}
+	if out != nil && len(payloadResp.Result) > 0 {
+		if err := json.Unmarshal(payloadResp.Result, out); err != nil {
+			return err
+		}
 	}
 	return nil
 }

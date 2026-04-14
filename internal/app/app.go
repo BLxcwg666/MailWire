@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	stdhtml "html"
+	stdmail "net/mail"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -19,6 +21,13 @@ import (
 	"mailwire/internal/telegram"
 
 	"go.uber.org/zap"
+	xhtml "golang.org/x/net/html"
+)
+
+const (
+	previewCollapsedLines      = 10
+	expandMailCallbackPrefix   = "mail:expand:"
+	collapseMailCallbackPrefix = "mail:collapse:"
 )
 
 type App struct {
@@ -28,6 +37,7 @@ type App struct {
 	bot       *telegram.Bot
 	senders   map[string]*smtpclient.Client
 	upstreams map[string]config.Upstream
+	startedAt time.Time
 }
 
 func New(cfg *config.Config, logger *zap.Logger) (*App, error) {
@@ -44,6 +54,13 @@ func New(cfg *config.Config, logger *zap.Logger) (*App, error) {
 		senders:   make(map[string]*smtpclient.Client),
 		upstreams: make(map[string]config.Upstream, len(cfg.Upstreams)),
 	}
+
+	startedAt, err := stateStore.GetOrInitFirstStartupTime(time.Now())
+	if err != nil {
+		stateStore.Close()
+		return nil, err
+	}
+	app.startedAt = startedAt
 
 	for _, upstream := range cfg.Upstreams {
 		app.upstreams[upstream.Name] = upstream
@@ -74,6 +91,7 @@ func (a *App) Run(ctx context.Context) error {
 			upstream.Name,
 			upstream.IMAP,
 			resolveProxy(a.cfg.Proxy, upstream.Proxy),
+			a.startedAt,
 			a.store,
 			func(ctx context.Context, mail imapclient.Mail) error {
 				return a.handleIncomingMail(ctx, upstream.Name, upstream.Telegram.ChatID, mail)
@@ -125,6 +143,9 @@ func (a *App) runTelegramLoop(ctx context.Context) error {
 
 		updates, err := a.bot.GetUpdates(ctx, offset, timeout)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return ctx.Err()
+			}
 			a.logger.Warn("telegram polling failed", log.Error(err))
 			select {
 			case <-ctx.Done():
@@ -147,6 +168,9 @@ func (a *App) runTelegramLoop(ctx context.Context) error {
 }
 
 func (a *App) handleUpdate(ctx context.Context, update telegram.Update) error {
+	if update.CallbackQuery != nil {
+		return a.handleCallbackQuery(ctx, update.CallbackQuery)
+	}
 	if update.Message == nil {
 		return nil
 	}
@@ -159,6 +183,9 @@ func (a *App) handleUpdate(ctx context.Context, update telegram.Update) error {
 	text := strings.TrimSpace(update.Message.Text)
 	if text == "" {
 		return nil
+	}
+	if update.Message.ReplyToMessage != nil && !strings.HasPrefix(text, "/") {
+		return a.handleTelegramReplyMessage(ctx, chatID, update.Message)
 	}
 
 	switch {
@@ -175,10 +202,64 @@ func (a *App) handleUpdate(ctx context.Context, update telegram.Update) error {
 	}
 }
 
+func (a *App) handleCallbackQuery(ctx context.Context, query *telegram.CallbackQuery) error {
+	if query == nil || query.Message == nil {
+		return nil
+	}
+	chatID := query.Message.Chat.ID
+	if !a.bot.IsAllowed(chatID) {
+		a.logger.Warn("ignored telegram callback from unauthorized chat", log.Int64("chat_id", chatID))
+		return nil
+	}
+
+	var err error
+	switch {
+	case strings.HasPrefix(query.Data, expandMailCallbackPrefix):
+		err = a.handleExpandMailCallback(ctx, chatID, query.Message.MessageID, strings.TrimPrefix(query.Data, expandMailCallbackPrefix))
+	case strings.HasPrefix(query.Data, collapseMailCallbackPrefix):
+		err = a.handleCollapseMailCallback(ctx, chatID, query.Message.MessageID, strings.TrimPrefix(query.Data, collapseMailCallbackPrefix))
+	default:
+		return a.bot.AnswerCallbackQuery(ctx, query.ID, "Invalid action")
+	}
+
+	answer := ""
+	if err != nil {
+		answer = "Expand failed"
+	}
+	if answerErr := a.bot.AnswerCallbackQuery(ctx, query.ID, answer); answerErr != nil && err == nil {
+		return answerErr
+	}
+	return err
+}
+
+func (a *App) handleExpandMailCallback(ctx context.Context, chatID int64, messageID int64, rawID string) error {
+	ref, refID, err := a.loadMailRefFromCallback(rawID)
+	if err != nil {
+		return err
+	}
+	html := renderMailNotificationHTML(ref.Upstream, ref.FromHeader, ref.FromAddr, ref.Subject, ref.PreviewHTML)
+	return a.bot.EditHTMLMessageWithButton(ctx, chatID, messageID, html, "↑ Less", fmt.Sprintf("%s%d", collapseMailCallbackPrefix, refID))
+}
+
+func (a *App) handleCollapseMailCallback(ctx context.Context, chatID int64, messageID int64, rawID string) error {
+	ref, refID, err := a.loadMailRefFromCallback(rawID)
+	if err != nil {
+		return err
+	}
+	html, truncated := renderCollapsedMailNotificationHTML(ref.Upstream, ref.FromHeader, ref.FromAddr, ref.Subject, ref.PreviewHTML, previewCollapsedLines)
+	if truncated {
+		return a.bot.EditHTMLMessageWithButton(ctx, chatID, messageID, html, "↓ More", fmt.Sprintf("%s%d", expandMailCallbackPrefix, refID))
+	}
+	return a.bot.EditHTMLMessage(ctx, chatID, messageID, html)
+}
+
 func (a *App) handleSendCommand(ctx context.Context, chatID int64, payload string) error {
-	parts := splitCommand(payload, 4)
+	parts, err := splitArgs(payload)
+	if err != nil {
+		return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Invalid command: %v", err))
+	}
 	if len(parts) != 4 {
-		return a.bot.SendMessage(ctx, chatID, "Usage: /send <account> | <to> | <subject> | <body>")
+		return a.bot.SendMessage(ctx, chatID, "Usage: /send <account> <to> <subject> <body>")
 	}
 
 	account := parts[0]
@@ -199,6 +280,22 @@ func (a *App) handleSendCommand(ctx context.Context, chatID int64, payload strin
 	return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Sent via %s to %s", account, parts[1]))
 }
 
+func (a *App) handleTelegramReplyMessage(ctx context.Context, chatID int64, message *telegram.Message) error {
+	if message == nil || message.ReplyToMessage == nil {
+		return nil
+	}
+	body := strings.TrimSpace(message.Text)
+	if body == "" {
+		return nil
+	}
+
+	ref, err := a.store.GetMailRefByTelegramMessage(chatID, message.ReplyToMessage.MessageID)
+	if err != nil {
+		return a.bot.SendMessage(ctx, chatID, "This message is not replyable")
+	}
+	return a.sendReply(ctx, chatID, ref, body)
+}
+
 func (a *App) handleReplyCommand(ctx context.Context, chatID int64, payload string) error {
 	parts := splitCommand(payload, 2)
 	if len(parts) != 2 {
@@ -214,13 +311,16 @@ func (a *App) handleReplyCommand(ctx context.Context, chatID int64, payload stri
 	if err != nil {
 		return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Unknown mail reference: %d", refID))
 	}
+	return a.sendReply(ctx, chatID, ref, parts[1])
+}
 
+func (a *App) sendReply(ctx context.Context, chatID int64, ref store.MailRef, body string) error {
 	sender, ok := a.senders[ref.Upstream]
 	if !ok {
 		return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("SMTP is not enabled for account: %s", ref.Upstream))
 	}
 	if strings.TrimSpace(ref.FromAddr) == "" {
-		return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Reference %d has no sender address to reply to", refID))
+		return a.bot.SendMessage(ctx, chatID, "This mail has no sender address to reply to")
 	}
 
 	headers := make(map[string]string)
@@ -239,7 +339,7 @@ func (a *App) handleReplyCommand(ctx context.Context, chatID int64, payload stri
 	message := smtpclient.Message{
 		To:      []string{ref.FromAddr},
 		Subject: subject,
-		Text:    parts[1],
+		Text:    body,
 		Headers: headers,
 	}
 	if err := sender.Send(message); err != nil {
@@ -250,19 +350,24 @@ func (a *App) handleReplyCommand(ctx context.Context, chatID int64, payload stri
 }
 
 func (a *App) handleIncomingMail(ctx context.Context, account string, chatID int64, mail imapclient.Mail) error {
-	refID, err := a.store.SaveMailRef(store.MailRef{
-		Upstream:   account,
-		MessageUID: mail.UID,
-		MessageID:  mail.MessageID,
-		InReplyTo:  mail.InReplyTo,
-		References: mail.References,
-		FromAddr:   mail.FromAddr,
-		FromHeader: mail.FromHeader,
-		Subject:    mail.Subject,
-		ReceivedAt: mail.ReceivedAt,
+	refID, inserted, err := a.store.SaveMailRef(store.MailRef{
+		Upstream:    account,
+		MessageUID:  mail.UID,
+		MessageID:   mail.MessageID,
+		InReplyTo:   mail.InReplyTo,
+		References:  mail.References,
+		FromAddr:    mail.FromAddr,
+		FromHeader:  mail.FromHeader,
+		Subject:     mail.Subject,
+		Preview:     mail.Preview,
+		PreviewHTML: mail.PreviewHTML,
+		ReceivedAt:  mail.ReceivedAt,
 	})
 	if err != nil {
 		return err
+	}
+	if !inserted {
+		return nil
 	}
 
 	upstream := a.upstreams[account]
@@ -270,26 +375,26 @@ func (a *App) handleIncomingMail(ctx context.Context, account string, chatID int
 		return nil
 	}
 
-	var builder strings.Builder
-	builder.WriteString(fmt.Sprintf("[#%d] %s\n", refID, account))
-	builder.WriteString(fmt.Sprintf("From: %s\n", fallback(mail.FromHeader, "-")))
-	builder.WriteString(fmt.Sprintf("Subject: %s\n", fallback(mail.Subject, "(no subject)")))
-	builder.WriteString(fmt.Sprintf("Date: %s\n", mail.ReceivedAt.Local().Format("2006-01-02 15:04:05")))
-	if len(mail.Attachments) > 0 {
-		builder.WriteString(fmt.Sprintf("Attachments: %s\n", strings.Join(mail.Attachments, ", ")))
+	html, truncated := renderCollapsedMailNotificationHTML(account, mail.FromHeader, mail.FromAddr, mail.Subject, mail.PreviewHTML, previewCollapsedLines)
+	var sent telegram.Message
+	if truncated {
+		sent, err = a.bot.SendHTMLMessageWithButtonResult(ctx, chatID, html, "↓ More", fmt.Sprintf("%s%d", expandMailCallbackPrefix, refID))
+	} else {
+		sent, err = a.bot.SendHTMLMessageResult(ctx, chatID, html)
 	}
-	builder.WriteString("\n")
-	builder.WriteString(mail.Preview)
-
-	return a.bot.SendMessage(ctx, chatID, builder.String())
+	if err != nil {
+		return err
+	}
+	return a.store.SaveTelegramMessageRef(chatID, sent.MessageID, refID)
 }
 
 func (a *App) helpText() string {
 	return strings.Join([]string{
 		"MailWire commands:",
 		"/accounts",
-		"/send <account> | <to> | <subject> | <body>",
-		"/reply <ref-id> | <body>",
+		"/send <account> <to> <subject> <body>",
+		"Reply to a mail notification to send an email reply",
+		"Quote subject/body when they contain spaces",
 	}, "\n")
 }
 
@@ -333,6 +438,51 @@ func splitCommand(input string, count int) []string {
 	return parts
 }
 
+func splitArgs(input string) ([]string, error) {
+	var args []string
+	var current strings.Builder
+	var quote rune
+	escaped := false
+
+	flush := func() {
+		if current.Len() == 0 {
+			return
+		}
+		args = append(args, current.String())
+		current.Reset()
+	}
+
+	for _, r := range input {
+		switch {
+		case escaped:
+			current.WriteRune(r)
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				current.WriteRune(r)
+			}
+		case r == '"' || r == '\'':
+			quote = r
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+			flush()
+		default:
+			current.WriteRune(r)
+		}
+	}
+	if escaped {
+		return nil, fmt.Errorf("unfinished escape")
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated quote")
+	}
+	flush()
+	return args, nil
+}
+
 func uniqueStrings(values []string) []string {
 	seen := make(map[string]struct{}, len(values))
 	result := make([]string, 0, len(values))
@@ -355,4 +505,149 @@ func fallback(value string, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+func formatSenderParts(fromHeader string, fromAddr string) (string, string) {
+	fromHeader = strings.TrimSpace(fromHeader)
+	fromAddr = strings.TrimSpace(fromAddr)
+
+	if fromHeader != "" {
+		if addr, err := stdmail.ParseAddress(fromHeader); err == nil {
+			name := strings.TrimSpace(addr.Name)
+			email := strings.TrimSpace(addr.Address)
+			if name == "" {
+				name = fallback(email, fromHeader)
+			}
+			if email == "" {
+				email = fromAddr
+			}
+			return name, email
+		}
+	}
+
+	if fromAddr != "" {
+		if trimmed := strings.TrimSpace(strings.TrimSuffix(fromHeader, "<"+fromAddr+">")); trimmed != "" {
+			return trimmed, fromAddr
+		}
+		return fromAddr, fromAddr
+	}
+
+	return fallback(fromHeader, "-"), ""
+}
+
+func renderMailNotificationHTML(account string, fromHeader string, fromAddr string, subject string, bodyHTML string) string {
+	var builder strings.Builder
+	builder.WriteString("🎯 <b>")
+	builder.WriteString(stdhtml.EscapeString(account))
+	builder.WriteString("</b>\n")
+
+	senderName, senderAddr := formatSenderParts(fromHeader, fromAddr)
+	builder.WriteString("✉️ <b>")
+	builder.WriteString(stdhtml.EscapeString(senderName))
+	builder.WriteString("</b>")
+	if senderAddr != "" {
+		builder.WriteString(" <i>&lt;")
+		builder.WriteString(stdhtml.EscapeString(senderAddr))
+		builder.WriteString("&gt;</i>")
+	}
+
+	builder.WriteString("\n")
+	builder.WriteString(stdhtml.EscapeString(fallback(subject, "(no subject)")))
+	if strings.TrimSpace(bodyHTML) != "" {
+		builder.WriteString("\n\n")
+		builder.WriteString(bodyHTML)
+	}
+	return builder.String()
+}
+
+func renderCollapsedMailNotificationHTML(account string, fromHeader string, fromAddr string, subject string, bodyHTML string, maxLines int) (string, bool) {
+	fullHTML := renderMailNotificationHTML(account, fromHeader, fromAddr, subject, bodyHTML)
+	return collapseTelegramHTMLLines(fullHTML, maxLines)
+}
+
+func collapseTelegramHTMLLines(input string, maxLines int) (string, bool) {
+	if maxLines <= 0 || strings.TrimSpace(input) == "" {
+		return "", strings.TrimSpace(input) != ""
+	}
+
+	tokenizer := xhtml.NewTokenizer(strings.NewReader(input))
+	var builder strings.Builder
+	lines := 1
+	openTags := make([]string, 0, 8)
+	truncated := false
+
+	closeOpenTags := func() {
+		for i := len(openTags) - 1; i >= 0; i-- {
+			builder.WriteString("</")
+			builder.WriteString(openTags[i])
+			builder.WriteString(">")
+		}
+	}
+
+	for {
+		typeToken := tokenizer.Next()
+		switch typeToken {
+		case xhtml.ErrorToken:
+			closeOpenTags()
+			return strings.Trim(builder.String(), "\n"), truncated
+		case xhtml.TextToken:
+			text := tokenizer.Token().Data
+			for _, r := range text {
+				if r == '\n' {
+					if lines >= maxLines {
+						truncated = true
+						closeOpenTags()
+						return strings.Trim(builder.String(), "\n"), true
+					}
+					builder.WriteRune(r)
+					lines++
+					continue
+				}
+				builder.WriteString(stdhtml.EscapeString(string(r)))
+			}
+		case xhtml.StartTagToken:
+			token := tokenizer.Token()
+			builder.WriteString(token.String())
+			if !isTelegramHTMLVoidTag(token.Data) {
+				openTags = append(openTags, strings.ToLower(token.Data))
+			}
+		case xhtml.EndTagToken:
+			token := tokenizer.Token()
+			builder.WriteString(token.String())
+			tag := strings.ToLower(token.Data)
+			if len(openTags) > 0 && openTags[len(openTags)-1] == tag {
+				openTags = openTags[:len(openTags)-1]
+				continue
+			}
+			for i := len(openTags) - 1; i >= 0; i-- {
+				if openTags[i] == tag {
+					openTags = append(openTags[:i], openTags[i+1:]...)
+					break
+				}
+			}
+		case xhtml.SelfClosingTagToken:
+			builder.WriteString(tokenizer.Token().String())
+		}
+	}
+}
+
+func isTelegramHTMLVoidTag(tag string) bool {
+	switch strings.ToLower(tag) {
+	case "br":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) loadMailRefFromCallback(rawID string) (store.MailRef, int64, error) {
+	refID, err := strconv.ParseInt(strings.TrimSpace(rawID), 10, 64)
+	if err != nil {
+		return store.MailRef{}, 0, fmt.Errorf("parse mail callback id %q: %w", rawID, err)
+	}
+	ref, err := a.store.GetMailRef(refID)
+	if err != nil {
+		return store.MailRef{}, 0, fmt.Errorf("load mail ref %d: %w", refID, err)
+	}
+	return ref, refID, nil
 }
