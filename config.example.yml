@@ -1,0 +1,76 @@
+data_dir: data
+
+log:
+  level: info
+
+telegram:
+  bot_token: "114514:abcdefg"
+  allowed_chat_ids:
+    - 1145141919
+  poll_timeout: 30s
+
+proxy:
+  socks5:
+    enabled: false
+    host: 127.0.0.1
+    port: 1080
+    user: ""
+    pass: ""
+
+upstreams:
+  - name: gmail-main
+    enabled: true
+    telegram:
+      chat_id: 123456789
+      notify_new_mail: true
+    imap:
+      enabled: true
+      host: imap.gmail.com
+      port: 993
+      secure: true
+      user: you@gmail.com
+      pass: app-password
+      folder: INBOX
+      idle_restart: 25m
+      reconnect_delay: 5s
+    smtp:
+      enabled: true
+      host: smtp.gmail.com
+      port: 465
+      secure: true
+      user: you@gmail.com
+      pass: app-password
+      from: "You <you@gmail.com>"
+      reply_to: ""
+
+  - name: zoho-work
+    enabled: false
+    telegram:
+      chat_id: 123456789
+      notify_new_mail: true
+    proxy:
+      socks5:
+        enabled: false
+        host: 127.0.0.1
+        port: 1080
+        user: ""
+        pass: ""
+    imap:
+      enabled: true
+      host: imap.zoho.com
+      port: 993
+      secure: true
+      user: work@example.com
+      pass: app-password
+      folder: INBOX
+      idle_restart: 25m
+      reconnect_delay: 5s
+    smtp:
+      enabled: true
+      host: smtp.zoho.com
+      port: 465
+      secure: true
+      user: work@example.com
+      pass: app-password
+      from: "Work <work@example.com>"
+      reply_to: ""
