@@ -27,6 +27,7 @@ type Mail struct {
 	UID         uint32
 	MessageID   string
 	InReplyTo   string
+	ReplyToAddr string
 	References  []string
 	FromHeader  string
 	FromAddr    string
@@ -258,7 +259,7 @@ func (w *Watcher) syncStartupMessages(ctx context.Context, c *client.Client, mai
 			continue
 		}
 		if err := w.onMail(ctx, mail); err != nil {
-			w.logger.Warn("mail handler failed", zap.Uint32("uid", uid), zap.Error(err))
+			return fmt.Errorf("handle startup mail uid %d: %w", uid, err)
 		}
 	}
 
@@ -296,7 +297,7 @@ func (w *Watcher) syncNewMessages(ctx context.Context, c *client.Client) error {
 			return err
 		}
 		if err := w.onMail(ctx, mail); err != nil {
-			w.logger.Warn("mail handler failed", zap.Uint32("uid", uid), zap.Error(err))
+			return fmt.Errorf("handle new mail uid %d: %w", uid, err)
 		}
 		if err := w.store.SetLastUID(w.name, uid); err != nil {
 			return err
@@ -377,6 +378,9 @@ func (w *Watcher) fetchMail(c *client.Client, uid uint32) (Mail, error) {
 	}
 	if refs, err := reader.Header.MsgIDList("References"); err == nil && len(refs) > 0 {
 		mail.References = refs
+	}
+	if addrs, err := reader.Header.AddressList("Reply-To"); err == nil && len(addrs) > 0 {
+		mail.ReplyToAddr = addrs[0].Address
 	}
 	if addrs, err := reader.Header.AddressList("From"); err == nil && len(addrs) > 0 {
 		mail.FromHeader = formatAddressList(addrs)

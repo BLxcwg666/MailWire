@@ -80,8 +80,17 @@ func (a *App) Close() error {
 }
 
 func (a *App) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	errCh := make(chan error, len(a.cfg.Upstreams)+1)
 	var wg sync.WaitGroup
+	reportError := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
 
 	for _, upstream := range a.cfg.Upstreams {
 		if !upstream.Enabled || !upstream.IMAP.Enabled {
@@ -102,8 +111,8 @@ func (a *App) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func(w *imapclient.Watcher) {
 			defer wg.Done()
-			if err := w.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				errCh <- err
+			if err := w.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+				reportError(err)
 			}
 		}(watcher)
 	}
@@ -111,17 +120,28 @@ func (a *App) Run(ctx context.Context) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := a.runTelegramLoop(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			errCh <- err
+		if err := a.runTelegramLoop(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+			reportError(err)
 		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
 	}()
 
 	select {
 	case <-ctx.Done():
-		wg.Wait()
+		cancel()
+		<-done
 		return ctx.Err()
 	case err := <-errCh:
+		cancel()
+		<-done
 		return err
+	case <-done:
+		return nil
 	}
 }
 
@@ -156,12 +176,12 @@ func (a *App) runTelegramLoop(ctx context.Context) error {
 		}
 
 		for _, update := range updates {
+			if err := a.handleUpdate(ctx, update); err != nil {
+				return fmt.Errorf("handle telegram update %d: %w", update.UpdateID, err)
+			}
 			offset = update.UpdateID + 1
 			if err := a.store.SetTelegramOffset(offset); err != nil {
-				a.logger.Warn("failed to persist telegram offset", log.Error(err))
-			}
-			if err := a.handleUpdate(ctx, update); err != nil {
-				a.logger.Warn("telegram update handler failed", log.Error(err))
+				return fmt.Errorf("persist telegram offset %d: %w", offset, err)
 			}
 		}
 	}
@@ -224,12 +244,15 @@ func (a *App) handleCallbackQuery(ctx context.Context, query *telegram.CallbackQ
 
 	answer := ""
 	if err != nil {
-		answer = "Expand failed"
+		answer = "Action failed"
 	}
-	if answerErr := a.bot.AnswerCallbackQuery(ctx, query.ID, answer); answerErr != nil && err == nil {
+	if answerErr := a.bot.AnswerCallbackQuery(ctx, query.ID, answer); answerErr != nil {
 		return answerErr
 	}
-	return err
+	if err != nil {
+		a.logger.Warn("telegram callback handler failed", log.Error(err), log.Int64("chat_id", chatID))
+	}
+	return nil
 }
 
 func (a *App) handleExpandMailCallback(ctx context.Context, chatID int64, messageID int64, rawID string) error {
@@ -277,7 +300,10 @@ func (a *App) handleSendCommand(ctx context.Context, chatID int64, payload strin
 		return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Send failed: %v", err))
 	}
 
-	return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Sent via %s to %s", account, parts[1]))
+	if err := a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Sent via %s to %s", account, parts[1])); err != nil {
+		a.logger.Warn("failed to send telegram confirmation for /send", log.Error(err), log.Int64("chat_id", chatID), log.String("account", account))
+	}
+	return nil
 }
 
 func (a *App) handleTelegramReplyMessage(ctx context.Context, chatID int64, message *telegram.Message) error {
@@ -319,8 +345,12 @@ func (a *App) sendReply(ctx context.Context, chatID int64, ref store.MailRef, bo
 	if !ok {
 		return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("SMTP is not enabled for account: %s", ref.Upstream))
 	}
-	if strings.TrimSpace(ref.FromAddr) == "" {
-		return a.bot.SendMessage(ctx, chatID, "This mail has no sender address to reply to")
+	replyToAddr := strings.TrimSpace(ref.ReplyToAddr)
+	if replyToAddr == "" {
+		replyToAddr = strings.TrimSpace(ref.FromAddr)
+	}
+	if replyToAddr == "" {
+		return a.bot.SendMessage(ctx, chatID, "This mail has no reply target address")
 	}
 
 	headers := make(map[string]string)
@@ -337,7 +367,7 @@ func (a *App) sendReply(ctx context.Context, chatID int64, ref store.MailRef, bo
 	}
 
 	message := smtpclient.Message{
-		To:      []string{ref.FromAddr},
+		To:      []string{replyToAddr},
 		Subject: subject,
 		Text:    body,
 		Headers: headers,
@@ -346,15 +376,19 @@ func (a *App) sendReply(ctx context.Context, chatID int64, ref store.MailRef, bo
 		return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Reply failed: %v", err))
 	}
 
-	return a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Reply sent to %s via %s", ref.FromAddr, ref.Upstream))
+	if err := a.bot.SendMessage(ctx, chatID, fmt.Sprintf("Reply sent to %s via %s", replyToAddr, ref.Upstream)); err != nil {
+		a.logger.Warn("failed to send telegram confirmation for /reply", log.Error(err), log.Int64("chat_id", chatID), log.String("account", ref.Upstream))
+	}
+	return nil
 }
 
 func (a *App) handleIncomingMail(ctx context.Context, account string, chatID int64, mail imapclient.Mail) error {
-	refID, inserted, err := a.store.SaveMailRef(store.MailRef{
+	refID, _, err := a.store.SaveMailRef(store.MailRef{
 		Upstream:    account,
 		MessageUID:  mail.UID,
 		MessageID:   mail.MessageID,
 		InReplyTo:   mail.InReplyTo,
+		ReplyToAddr: mail.ReplyToAddr,
 		References:  mail.References,
 		FromAddr:    mail.FromAddr,
 		FromHeader:  mail.FromHeader,
@@ -366,12 +400,17 @@ func (a *App) handleIncomingMail(ctx context.Context, account string, chatID int
 	if err != nil {
 		return err
 	}
-	if !inserted {
-		return nil
-	}
 
 	upstream := a.upstreams[account]
 	if !upstream.Telegram.NotifyNewMail || chatID == 0 {
+		return nil
+	}
+
+	notified, err := a.store.IsMailRefNotified(refID)
+	if err != nil {
+		return err
+	}
+	if notified {
 		return nil
 	}
 
@@ -385,7 +424,13 @@ func (a *App) handleIncomingMail(ctx context.Context, account string, chatID int
 	if err != nil {
 		return err
 	}
-	return a.store.SaveTelegramMessageRef(chatID, sent.MessageID, refID)
+	if err := a.store.MarkMailRefNotified(refID); err != nil {
+		return err
+	}
+	if err := a.store.SaveTelegramMessageRef(chatID, sent.MessageID, refID); err != nil {
+		a.logger.Warn("failed to persist telegram message mapping", log.Error(err), log.Int64("chat_id", chatID), log.String("account", account))
+	}
+	return nil
 }
 
 func (a *App) helpText() string {

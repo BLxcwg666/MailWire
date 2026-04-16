@@ -22,6 +22,7 @@ type MailRef struct {
 	MessageUID  uint32
 	MessageID   string
 	InReplyTo   string
+	ReplyToAddr string
 	References  []string
 	FromAddr    string
 	FromHeader  string
@@ -58,11 +59,13 @@ func Open(path string) (*Store, error) {
 			message_uid INTEGER NOT NULL,
 			message_id TEXT NOT NULL,
 			in_reply_to TEXT NOT NULL,
+			reply_to_addr TEXT NOT NULL DEFAULT '',
 			references_text TEXT NOT NULL,
 			from_addr TEXT NOT NULL,
 			from_header TEXT NOT NULL,
 			subject TEXT NOT NULL,
 			received_at TEXT NOT NULL,
+			telegram_notified INTEGER NOT NULL DEFAULT 0,
 			UNIQUE(upstream, message_uid)
 		);`,
 		`CREATE TABLE IF NOT EXISTS mail_previews (
@@ -83,8 +86,25 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("init sqlite schema: %w", err)
 		}
 	}
+	if err := ensureMailRefColumns(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 
 	return &Store{db: db}, nil
+}
+
+func ensureMailRefColumns(db *sql.DB) error {
+	alterStatements := []string{
+		`ALTER TABLE mail_refs ADD COLUMN reply_to_addr TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE mail_refs ADD COLUMN telegram_notified INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range alterStatements {
+		if _, err := db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+			return fmt.Errorf("migrate mail_refs schema: %w", err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -126,13 +146,22 @@ func (s *Store) SetLastUID(upstream string, uid uint32) error {
 func (s *Store) SaveMailRef(ref MailRef) (int64, bool, error) {
 	refsText := strings.Join(ref.References, " ")
 	result, err := s.db.Exec(
-		`INSERT INTO mail_refs (upstream, message_uid, message_id, in_reply_to, references_text, from_addr, from_header, subject, received_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(upstream, message_uid) DO NOTHING`,
+		`INSERT INTO mail_refs (upstream, message_uid, message_id, in_reply_to, reply_to_addr, references_text, from_addr, from_header, subject, received_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(upstream, message_uid) DO UPDATE SET
+		 	message_id = excluded.message_id,
+		 	in_reply_to = excluded.in_reply_to,
+		 	reply_to_addr = excluded.reply_to_addr,
+		 	references_text = excluded.references_text,
+		 	from_addr = excluded.from_addr,
+		 	from_header = excluded.from_header,
+		 	subject = excluded.subject,
+		 	received_at = excluded.received_at`,
 		ref.Upstream,
 		ref.MessageUID,
 		ref.MessageID,
 		ref.InReplyTo,
+		ref.ReplyToAddr,
 		refsText,
 		ref.FromAddr,
 		ref.FromHeader,
@@ -172,7 +201,7 @@ func (s *Store) GetMailRef(id int64) (MailRef, error) {
 	var refsText string
 	var receivedAt string
 	err := s.db.QueryRow(
-		`SELECT id, upstream, message_uid, message_id, in_reply_to, references_text, from_addr, from_header, subject, received_at
+		`SELECT id, upstream, message_uid, message_id, in_reply_to, reply_to_addr, references_text, from_addr, from_header, subject, received_at
 		 FROM mail_refs WHERE id = ?`,
 		id,
 	).Scan(
@@ -181,6 +210,7 @@ func (s *Store) GetMailRef(id int64) (MailRef, error) {
 		&ref.MessageUID,
 		&ref.MessageID,
 		&ref.InReplyTo,
+		&ref.ReplyToAddr,
 		&refsText,
 		&ref.FromAddr,
 		&ref.FromHeader,
@@ -202,6 +232,23 @@ func (s *Store) GetMailRef(id int64) (MailRef, error) {
 		id,
 	).Scan(&ref.Preview, &ref.PreviewHTML)
 	return ref, nil
+}
+
+func (s *Store) IsMailRefNotified(id int64) (bool, error) {
+	var notified int64
+	err := s.db.QueryRow(`SELECT telegram_notified FROM mail_refs WHERE id = ?`, id).Scan(&notified)
+	if err != nil {
+		return false, fmt.Errorf("query mail ref notification state: %w", err)
+	}
+	return notified != 0, nil
+}
+
+func (s *Store) MarkMailRefNotified(id int64) error {
+	_, err := s.db.Exec(`UPDATE mail_refs SET telegram_notified = 1 WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("mark mail ref notified: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) SaveTelegramMessageRef(chatID int64, messageID int64, mailRefID int64) error {

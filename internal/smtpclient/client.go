@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"crypto/tls"
 	"fmt"
+	"mime"
 	"net"
 	stdmail "net/mail"
 	"net/smtp"
+	"sort"
 	"strings"
 	"time"
 
@@ -163,21 +165,73 @@ func buildMessageBytes(from string, to []string, msg Message, replyTo string) []
 	}
 
 	writeHeader("MIME-Version", "1.0")
-	writeHeader("From", from)
-	writeHeader("To", strings.Join(to, ", "))
-	writeHeader("Subject", msg.Subject)
+	writeHeader("From", formatAddressHeader(from))
+	writeHeader("To", formatAddressListHeader(to))
+	writeHeader("Subject", encodeHeaderValue(msg.Subject))
 	writeHeader("Date", time.Now().Format(time.RFC1123Z))
 	if replyTo != "" {
-		writeHeader("Reply-To", replyTo)
+		writeHeader("Reply-To", formatAddressHeader(replyTo))
 	}
-	for key, value := range msg.Headers {
-		writeHeader(key, value)
+	headerKeys := make([]string, 0, len(msg.Headers))
+	for key := range msg.Headers {
+		headerKeys = append(headerKeys, key)
+	}
+	sort.Strings(headerKeys)
+	for _, key := range headerKeys {
+		writeHeader(key, encodeHeaderValue(msg.Headers[key]))
 	}
 	writeHeader("Content-Type", "text/plain; charset=UTF-8")
 	writeHeader("Content-Transfer-Encoding", "8bit")
 	body.WriteString("\r\n")
 	body.WriteString(msg.Text)
 	return body.Bytes()
+}
+
+func formatAddressHeader(raw string) string {
+	raw = sanitizeHeaderValue(raw)
+	if raw == "" {
+		return ""
+	}
+	if addr, err := stdmail.ParseAddress(raw); err == nil {
+		return addr.String()
+	}
+	return raw
+}
+
+func formatAddressListHeader(values []string) string {
+	formatted := make([]string, 0, len(values))
+	for _, value := range values {
+		if headerValue := formatAddressHeader(value); headerValue != "" {
+			formatted = append(formatted, headerValue)
+		}
+	}
+	return strings.Join(formatted, ", ")
+}
+
+func encodeHeaderValue(value string) string {
+	value = sanitizeHeaderValue(value)
+	if value == "" {
+		return ""
+	}
+	if isASCIIHeaderValue(value) {
+		return value
+	}
+	return mime.QEncoding.Encode("utf-8", value)
+}
+
+func sanitizeHeaderValue(value string) string {
+	value = strings.ReplaceAll(value, "\r", " ")
+	value = strings.ReplaceAll(value, "\n", " ")
+	return strings.Join(strings.Fields(value), " ")
+}
+
+func isASCIIHeaderValue(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeRecipients(input []string) []string {

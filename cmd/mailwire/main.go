@@ -34,14 +34,21 @@ func main() {
 
 	application, err := app.New(cfg, logger)
 	if err != nil {
-		logger.Fatal("failed to initialize app", log.Error(err))
+		logger.Error("failed to initialize app", log.Error(err))
+		_ = logger.Sync()
+		os.Exit(1)
 	}
-	defer application.Close()
 
 	logger.Info("mailwire starting", log.StartField(), log.String("config", *configPath))
 
-	if err := application.Run(ctx); err != nil && err != context.Canceled {
-		logger.Fatal("mailwire stopped with error", log.Error(err))
+	runErr := application.Run(ctx)
+	if err := application.Close(); err != nil {
+		logger.Warn("failed to close app", log.Error(err))
+	}
+	if err := runErr; err != nil && err != context.Canceled {
+		logger.Error("mailwire stopped with error", log.Error(err))
+		_ = logger.Sync()
+		os.Exit(1)
 	}
 
 	logger.Info("mailwire stopped", log.SuccessField())
