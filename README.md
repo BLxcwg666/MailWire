@@ -15,8 +15,8 @@ MailWire is a small Go service that watches one or more IMAP inboxes, forwards n
 
 ```text
 /accounts
-/send <account> | <to> | <subject> | <body>
-/reply <ref-id> | <body>
+/send <account> <to> <subject> <body>
+/reply <ref-id> <body>
 ```
 
 Incoming mails are forwarded with a short reference id like `[#12]`, which can be used by `/reply`.

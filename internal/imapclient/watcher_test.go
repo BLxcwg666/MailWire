@@ -37,6 +37,18 @@ func TestBuildPreviewPrefersHTMLWhenAvailable(t *testing.T) {
 	}
 }
 
+func TestBuildPreviewFallsBackToPlainWhenHTMLIsThin(t *testing.T) {
+	plain := []string{"Your verification code is 123456 and expires in 10 minutes."}
+	html := []string{`<div><a href="https://example.com/verify">Verify</a></div>`}
+	gotText, gotHTML := buildPreview(plain, html)
+	if gotText != "Your verification code is 123456 and expires in 10 minutes." {
+		t.Fatalf("buildPreview() text = %q", gotText)
+	}
+	if gotHTML != "Your verification code is 123456 and expires in 10 minutes." {
+		t.Fatalf("buildPreview() html = %q", gotHTML)
+	}
+}
+
 func TestCleanPlainTextUnwrapsWrappedURLs(t *testing.T) {
 	input := "请访问 <<[https://example.com/path?\nfoo=1&bar=2]>> 获取详情"
 	got := cleanPlainText(input)

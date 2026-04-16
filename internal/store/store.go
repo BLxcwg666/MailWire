@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +24,7 @@ type MailRef struct {
 	MessageID   string
 	InReplyTo   string
 	ReplyToAddr string
+	Attachments []string
 	References  []string
 	FromAddr    string
 	FromHeader  string
@@ -60,6 +62,7 @@ func Open(path string) (*Store, error) {
 			message_id TEXT NOT NULL,
 			in_reply_to TEXT NOT NULL,
 			reply_to_addr TEXT NOT NULL DEFAULT '',
+			attachments_text TEXT NOT NULL DEFAULT '[]',
 			references_text TEXT NOT NULL,
 			from_addr TEXT NOT NULL,
 			from_header TEXT NOT NULL,
@@ -77,6 +80,7 @@ func Open(path string) (*Store, error) {
 			chat_id INTEGER NOT NULL,
 			message_id INTEGER NOT NULL,
 			mail_ref_id INTEGER NOT NULL,
+			expanded_message_id INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (chat_id, message_id)
 		);`,
 	}
@@ -90,6 +94,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := ensureTelegramMessageRefColumns(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 
 	return &Store{db: db}, nil
 }
@@ -97,11 +105,24 @@ func Open(path string) (*Store, error) {
 func ensureMailRefColumns(db *sql.DB) error {
 	alterStatements := []string{
 		`ALTER TABLE mail_refs ADD COLUMN reply_to_addr TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE mail_refs ADD COLUMN attachments_text TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE mail_refs ADD COLUMN telegram_notified INTEGER NOT NULL DEFAULT 0`,
 	}
 	for _, stmt := range alterStatements {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
 			return fmt.Errorf("migrate mail_refs schema: %w", err)
+		}
+	}
+	return nil
+}
+
+func ensureTelegramMessageRefColumns(db *sql.DB) error {
+	alterStatements := []string{
+		`ALTER TABLE telegram_message_refs ADD COLUMN expanded_message_id INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range alterStatements {
+		if _, err := db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+			return fmt.Errorf("migrate telegram_message_refs schema: %w", err)
 		}
 	}
 	return nil
@@ -144,14 +165,19 @@ func (s *Store) SetLastUID(upstream string, uid uint32) error {
 }
 
 func (s *Store) SaveMailRef(ref MailRef) (int64, bool, error) {
+	attachmentsText, err := encodeStringSlice(ref.Attachments)
+	if err != nil {
+		return 0, false, fmt.Errorf("encode attachments: %w", err)
+	}
 	refsText := strings.Join(ref.References, " ")
 	result, err := s.db.Exec(
-		`INSERT INTO mail_refs (upstream, message_uid, message_id, in_reply_to, reply_to_addr, references_text, from_addr, from_header, subject, received_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO mail_refs (upstream, message_uid, message_id, in_reply_to, reply_to_addr, attachments_text, references_text, from_addr, from_header, subject, received_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(upstream, message_uid) DO UPDATE SET
 		 	message_id = excluded.message_id,
 		 	in_reply_to = excluded.in_reply_to,
 		 	reply_to_addr = excluded.reply_to_addr,
+		 	attachments_text = excluded.attachments_text,
 		 	references_text = excluded.references_text,
 		 	from_addr = excluded.from_addr,
 		 	from_header = excluded.from_header,
@@ -162,6 +188,7 @@ func (s *Store) SaveMailRef(ref MailRef) (int64, bool, error) {
 		ref.MessageID,
 		ref.InReplyTo,
 		ref.ReplyToAddr,
+		attachmentsText,
 		refsText,
 		ref.FromAddr,
 		ref.FromHeader,
@@ -198,10 +225,11 @@ func (s *Store) SaveMailRef(ref MailRef) (int64, bool, error) {
 
 func (s *Store) GetMailRef(id int64) (MailRef, error) {
 	var ref MailRef
+	var attachmentsText string
 	var refsText string
 	var receivedAt string
 	err := s.db.QueryRow(
-		`SELECT id, upstream, message_uid, message_id, in_reply_to, reply_to_addr, references_text, from_addr, from_header, subject, received_at
+		`SELECT id, upstream, message_uid, message_id, in_reply_to, reply_to_addr, attachments_text, references_text, from_addr, from_header, subject, received_at
 		 FROM mail_refs WHERE id = ?`,
 		id,
 	).Scan(
@@ -211,6 +239,7 @@ func (s *Store) GetMailRef(id int64) (MailRef, error) {
 		&ref.MessageID,
 		&ref.InReplyTo,
 		&ref.ReplyToAddr,
+		&attachmentsText,
 		&refsText,
 		&ref.FromAddr,
 		&ref.FromHeader,
@@ -222,6 +251,9 @@ func (s *Store) GetMailRef(id int64) (MailRef, error) {
 	}
 	if refsText != "" {
 		ref.References = strings.Fields(refsText)
+	}
+	if ref.Attachments, err = decodeStringSlice(attachmentsText); err != nil {
+		return MailRef{}, fmt.Errorf("decode attachments for mail ref %d: %w", id, err)
 	}
 	t, err := time.Parse(time.RFC3339, receivedAt)
 	if err == nil {
@@ -253,8 +285,8 @@ func (s *Store) MarkMailRefNotified(id int64) error {
 
 func (s *Store) SaveTelegramMessageRef(chatID int64, messageID int64, mailRefID int64) error {
 	_, err := s.db.Exec(
-		`INSERT INTO telegram_message_refs (chat_id, message_id, mail_ref_id)
-		 VALUES (?, ?, ?)
+		`INSERT INTO telegram_message_refs (chat_id, message_id, mail_ref_id, expanded_message_id)
+		 VALUES (?, ?, ?, 0)
 		 ON CONFLICT(chat_id, message_id) DO UPDATE SET mail_ref_id = excluded.mail_ref_id`,
 		chatID,
 		messageID,
@@ -262,6 +294,51 @@ func (s *Store) SaveTelegramMessageRef(chatID int64, messageID int64, mailRefID 
 	)
 	if err != nil {
 		return fmt.Errorf("upsert telegram message ref: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetExpandedTelegramMessage(chatID int64, messageID int64) (int64, error) {
+	var expandedMessageID int64
+	err := s.db.QueryRow(
+		`SELECT expanded_message_id FROM telegram_message_refs WHERE chat_id = ? AND message_id = ?`,
+		chatID,
+		messageID,
+	).Scan(&expandedMessageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("query expanded telegram message ref: %w", err)
+	}
+	return expandedMessageID, nil
+}
+
+func (s *Store) SetExpandedTelegramMessage(chatID int64, messageID int64, expandedMessageID int64) error {
+	_, err := s.db.Exec(
+		`UPDATE telegram_message_refs SET expanded_message_id = ? WHERE chat_id = ? AND message_id = ?`,
+		expandedMessageID,
+		chatID,
+		messageID,
+	)
+	if err != nil {
+		return fmt.Errorf("set expanded telegram message ref: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ClearExpandedTelegramMessage(chatID int64, messageID int64) error {
+	return s.SetExpandedTelegramMessage(chatID, messageID, 0)
+}
+
+func (s *Store) DeleteTelegramMessageRef(chatID int64, messageID int64) error {
+	_, err := s.db.Exec(
+		`DELETE FROM telegram_message_refs WHERE chat_id = ? AND message_id = ?`,
+		chatID,
+		messageID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete telegram message ref: %w", err)
 	}
 	return nil
 }
@@ -347,4 +424,27 @@ func (s *Store) setString(key string, value string) error {
 		value,
 	)
 	return err
+}
+
+func encodeStringSlice(values []string) (string, error) {
+	if len(values) == 0 {
+		return "[]", nil
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
+func decodeStringSlice(value string) ([]string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	var values []string
+	if err := json.Unmarshal([]byte(value), &values); err != nil {
+		return nil, err
+	}
+	return values, nil
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"mailwire/internal/config"
 	"mailwire/internal/imapclient"
@@ -28,6 +29,11 @@ const (
 	previewCollapsedLines      = 10
 	expandMailCallbackPrefix   = "mail:expand:"
 	collapseMailCallbackPrefix = "mail:collapse:"
+	maxTelegramVisibleRunes    = 3500
+	maxSubjectRunes            = 160
+	maxAttachmentSummaryRunes  = 200
+	maxAttachmentNameRunes     = 48
+	maxAttachmentNamesShown    = 3
 )
 
 type App struct {
@@ -260,8 +266,25 @@ func (a *App) handleExpandMailCallback(ctx context.Context, chatID int64, messag
 	if err != nil {
 		return err
 	}
-	html := renderMailNotificationHTML(ref.Upstream, ref.FromHeader, ref.FromAddr, ref.Subject, ref.PreviewHTML)
-	return a.bot.EditHTMLMessageWithButton(ctx, chatID, messageID, html, "↑ Less", fmt.Sprintf("%s%d", collapseMailCallbackPrefix, refID))
+	parts, _ := renderExpandedMailNotificationHTMLParts(ref.Upstream, ref.FromHeader, ref.FromAddr, ref.Subject, ref.PreviewHTML, ref.Attachments)
+	if len(parts) == 0 {
+		return fmt.Errorf("expanded mail content is empty")
+	}
+
+	extraMessageID, err := a.store.GetExpandedTelegramMessage(chatID, messageID)
+	if err != nil {
+		return err
+	}
+	if len(parts) > 1 {
+		extraMessageID, err = a.upsertExpandedMessage(ctx, chatID, messageID, refID, extraMessageID, parts[1])
+		if err != nil {
+			return err
+		}
+	} else if err := a.deleteExpandedMessage(ctx, chatID, messageID, extraMessageID); err != nil {
+		return err
+	}
+
+	return a.bot.EditHTMLMessageWithButton(ctx, chatID, messageID, parts[0], "↑ Less", fmt.Sprintf("%s%d", collapseMailCallbackPrefix, refID))
 }
 
 func (a *App) handleCollapseMailCallback(ctx context.Context, chatID int64, messageID int64, rawID string) error {
@@ -269,11 +292,66 @@ func (a *App) handleCollapseMailCallback(ctx context.Context, chatID int64, mess
 	if err != nil {
 		return err
 	}
-	html, truncated := renderCollapsedMailNotificationHTML(ref.Upstream, ref.FromHeader, ref.FromAddr, ref.Subject, ref.PreviewHTML, previewCollapsedLines)
+	extraMessageID, err := a.store.GetExpandedTelegramMessage(chatID, messageID)
+	if err != nil {
+		return err
+	}
+	if err := a.deleteExpandedMessage(ctx, chatID, messageID, extraMessageID); err != nil {
+		return err
+	}
+	html, truncated := renderCollapsedMailNotificationHTML(ref.Upstream, ref.FromHeader, ref.FromAddr, ref.Subject, ref.PreviewHTML, ref.Attachments, previewCollapsedLines)
 	if truncated {
 		return a.bot.EditHTMLMessageWithButton(ctx, chatID, messageID, html, "↓ More", fmt.Sprintf("%s%d", expandMailCallbackPrefix, refID))
 	}
 	return a.bot.EditHTMLMessage(ctx, chatID, messageID, html)
+}
+
+func (a *App) upsertExpandedMessage(ctx context.Context, chatID int64, primaryMessageID int64, refID int64, extraMessageID int64, html string) (int64, error) {
+	if extraMessageID > 0 {
+		if err := a.bot.EditHTMLMessage(ctx, chatID, extraMessageID, html); err == nil {
+			return extraMessageID, nil
+		}
+		if err := a.store.DeleteTelegramMessageRef(chatID, extraMessageID); err != nil {
+			a.logger.Warn("failed to remove stale expanded telegram message ref", log.Error(err), log.Int64("chat_id", chatID))
+		}
+		if err := a.store.ClearExpandedTelegramMessage(chatID, primaryMessageID); err != nil {
+			return 0, err
+		}
+		extraMessageID = 0
+	}
+
+	sent, err := a.bot.SendHTMLMessageResult(ctx, chatID, html)
+	if err != nil {
+		return 0, err
+	}
+	if err := a.store.SaveTelegramMessageRef(chatID, sent.MessageID, refID); err != nil {
+		return 0, err
+	}
+	if err := a.store.SetExpandedTelegramMessage(chatID, primaryMessageID, sent.MessageID); err != nil {
+		return 0, err
+	}
+	return sent.MessageID, nil
+}
+
+func (a *App) deleteExpandedMessage(ctx context.Context, chatID int64, primaryMessageID int64, extraMessageID int64) error {
+	if extraMessageID == 0 {
+		return a.store.ClearExpandedTelegramMessage(chatID, primaryMessageID)
+	}
+	if err := a.bot.DeleteMessage(ctx, chatID, extraMessageID); err != nil && !isIgnorableTelegramDeleteError(err) {
+		return err
+	}
+	if err := a.store.DeleteTelegramMessageRef(chatID, extraMessageID); err != nil {
+		return err
+	}
+	return a.store.ClearExpandedTelegramMessage(chatID, primaryMessageID)
+}
+
+func isIgnorableTelegramDeleteError(err error) bool {
+	if err == nil {
+		return false
+	}
+	raw := strings.ToLower(err.Error())
+	return strings.Contains(raw, "message to delete not found") || strings.Contains(raw, "message can't be deleted")
 }
 
 func (a *App) handleSendCommand(ctx context.Context, chatID int64, payload string) error {
@@ -389,6 +467,7 @@ func (a *App) handleIncomingMail(ctx context.Context, account string, chatID int
 		MessageID:   mail.MessageID,
 		InReplyTo:   mail.InReplyTo,
 		ReplyToAddr: mail.ReplyToAddr,
+		Attachments: mail.Attachments,
 		References:  mail.References,
 		FromAddr:    mail.FromAddr,
 		FromHeader:  mail.FromHeader,
@@ -414,7 +493,7 @@ func (a *App) handleIncomingMail(ctx context.Context, account string, chatID int
 		return nil
 	}
 
-	html, truncated := renderCollapsedMailNotificationHTML(account, mail.FromHeader, mail.FromAddr, mail.Subject, mail.PreviewHTML, previewCollapsedLines)
+	html, truncated := renderCollapsedMailNotificationHTML(account, mail.FromHeader, mail.FromAddr, mail.Subject, mail.PreviewHTML, mail.Attachments, previewCollapsedLines)
 	var sent telegram.Message
 	if truncated {
 		sent, err = a.bot.SendHTMLMessageWithButtonResult(ctx, chatID, html, "↓ More", fmt.Sprintf("%s%d", expandMailCallbackPrefix, refID))
@@ -580,7 +659,12 @@ func formatSenderParts(fromHeader string, fromAddr string) (string, string) {
 	return fallback(fromHeader, "-"), ""
 }
 
-func renderMailNotificationHTML(account string, fromHeader string, fromAddr string, subject string, bodyHTML string) string {
+func renderMailNotificationHTML(account string, fromHeader string, fromAddr string, subject string, bodyHTML string, attachments []string) string {
+	truncated, _ := truncateTelegramHTMLVisibleRunes(renderMailNotificationHTMLRaw(account, fromHeader, fromAddr, subject, bodyHTML, attachments), maxTelegramVisibleRunes)
+	return truncated
+}
+
+func renderMailNotificationHTMLRaw(account string, fromHeader string, fromAddr string, subject string, bodyHTML string, attachments []string) string {
 	var builder strings.Builder
 	builder.WriteString("🎯 <b>")
 	builder.WriteString(stdhtml.EscapeString(account))
@@ -597,7 +681,11 @@ func renderMailNotificationHTML(account string, fromHeader string, fromAddr stri
 	}
 
 	builder.WriteString("\n")
-	builder.WriteString(stdhtml.EscapeString(fallback(subject, "(no subject)")))
+	builder.WriteString(stdhtml.EscapeString(truncateRunes(fallback(subject, "(no subject)"), maxSubjectRunes)))
+	if attachmentSummary := formatAttachmentSummary(attachments); attachmentSummary != "" {
+		builder.WriteString("\n📎 ")
+		builder.WriteString(stdhtml.EscapeString(attachmentSummary))
+	}
 	if strings.TrimSpace(bodyHTML) != "" {
 		builder.WriteString("\n\n")
 		builder.WriteString(bodyHTML)
@@ -605,9 +693,257 @@ func renderMailNotificationHTML(account string, fromHeader string, fromAddr stri
 	return builder.String()
 }
 
-func renderCollapsedMailNotificationHTML(account string, fromHeader string, fromAddr string, subject string, bodyHTML string, maxLines int) (string, bool) {
-	fullHTML := renderMailNotificationHTML(account, fromHeader, fromAddr, subject, bodyHTML)
-	return collapseTelegramHTMLLines(fullHTML, maxLines)
+func renderCollapsedMailNotificationHTML(account string, fromHeader string, fromAddr string, subject string, bodyHTML string, attachments []string, maxLines int) (string, bool) {
+	fullHTML := renderMailNotificationHTMLRaw(account, fromHeader, fromAddr, subject, bodyHTML, attachments)
+	collapsedHTML, truncated := collapseTelegramHTMLLines(fullHTML, maxLines)
+	collapsedHTML, overflow := truncateTelegramHTMLVisibleRunes(collapsedHTML, maxTelegramVisibleRunes)
+	return collapsedHTML, truncated || overflow
+}
+
+func renderExpandedMailNotificationHTMLParts(account string, fromHeader string, fromAddr string, subject string, bodyHTML string, attachments []string) ([]string, bool) {
+	fullHTML := renderMailNotificationHTMLRaw(account, fromHeader, fromAddr, subject, bodyHTML, attachments)
+	return splitTelegramHTMLVisibleRunes(fullHTML, maxTelegramVisibleRunes, 2)
+}
+
+func truncateTelegramHTMLVisibleRunes(input string, maxVisibleRunes int) (string, bool) {
+	if maxVisibleRunes <= 0 || strings.TrimSpace(input) == "" {
+		return "", strings.TrimSpace(input) != ""
+	}
+	if telegramHTMLVisibleRuneCount(input) <= maxVisibleRunes {
+		return input, false
+	}
+	visibleLimit := maxVisibleRunes
+	suffix := ""
+	if maxVisibleRunes > 3 {
+		visibleLimit = maxVisibleRunes - 3
+		suffix = "..."
+	}
+
+	tokenizer := xhtml.NewTokenizer(strings.NewReader(input))
+	var builder strings.Builder
+	visibleRunes := 0
+	openTags := make([]string, 0, 8)
+
+	closeOpenTags := func() {
+		for i := len(openTags) - 1; i >= 0; i-- {
+			builder.WriteString("</")
+			builder.WriteString(openTags[i])
+			builder.WriteString(">")
+		}
+	}
+	finish := func(truncated bool) (string, bool) {
+		closeOpenTags()
+		return strings.Trim(builder.String(), "\n"), truncated
+	}
+
+	for {
+		switch tokenizer.Next() {
+		case xhtml.ErrorToken:
+			return finish(false)
+		case xhtml.TextToken:
+			text := tokenizer.Token().Data
+			for _, r := range text {
+				if visibleRunes >= visibleLimit {
+					if suffix != "" {
+						builder.WriteString(stdhtml.EscapeString(suffix))
+					}
+					return finish(true)
+				}
+				builder.WriteString(stdhtml.EscapeString(string(r)))
+				visibleRunes++
+			}
+		case xhtml.StartTagToken:
+			token := tokenizer.Token()
+			builder.WriteString(token.String())
+			if !isTelegramHTMLVoidTag(token.Data) {
+				openTags = append(openTags, strings.ToLower(token.Data))
+			}
+		case xhtml.EndTagToken:
+			token := tokenizer.Token()
+			builder.WriteString(token.String())
+			tag := strings.ToLower(token.Data)
+			if len(openTags) > 0 && openTags[len(openTags)-1] == tag {
+				openTags = openTags[:len(openTags)-1]
+				continue
+			}
+			for i := len(openTags) - 1; i >= 0; i-- {
+				if openTags[i] == tag {
+					openTags = append(openTags[:i], openTags[i+1:]...)
+					break
+				}
+			}
+		case xhtml.SelfClosingTagToken:
+			builder.WriteString(tokenizer.Token().String())
+		}
+	}
+}
+
+func telegramHTMLVisibleRuneCount(input string) int {
+	tokenizer := xhtml.NewTokenizer(strings.NewReader(input))
+	count := 0
+	for {
+		switch tokenizer.Next() {
+		case xhtml.ErrorToken:
+			return count
+		case xhtml.TextToken:
+			count += utf8.RuneCountInString(tokenizer.Token().Data)
+		}
+	}
+}
+
+type telegramOpenTag struct {
+	name  string
+	start string
+}
+
+func splitTelegramHTMLVisibleRunes(input string, maxVisibleRunes int, maxParts int) ([]string, bool) {
+	if maxVisibleRunes <= 0 || maxParts <= 0 || strings.TrimSpace(input) == "" {
+		return nil, strings.TrimSpace(input) != ""
+	}
+	totalVisibleRunes := telegramHTMLVisibleRuneCount(input)
+	if totalVisibleRunes <= maxVisibleRunes {
+		return []string{input}, false
+	}
+
+	truncated := totalVisibleRunes > maxVisibleRunes*maxParts
+	limits := make([]int, maxParts)
+	for i := range limits {
+		limits[i] = maxVisibleRunes
+	}
+	if truncated && limits[maxParts-1] > 3 {
+		limits[maxParts-1] -= 3
+	}
+
+	tokenizer := xhtml.NewTokenizer(strings.NewReader(input))
+	builders := make([]strings.Builder, maxParts)
+	started := make([]bool, maxParts)
+	parts := make([]string, 0, maxParts)
+	openTags := make([]telegramOpenTag, 0, 8)
+	currentPart := 0
+	visibleRunes := 0
+
+	ensurePrefix := func(index int) {
+		if started[index] {
+			return
+		}
+		for _, tag := range openTags {
+			builders[index].WriteString(tag.start)
+		}
+		started[index] = true
+	}
+	closeWithOpenTags := func(index int) {
+		for i := len(openTags) - 1; i >= 0; i-- {
+			builders[index].WriteString("</")
+			builders[index].WriteString(openTags[i].name)
+			builders[index].WriteString(">")
+		}
+	}
+	flushCurrentPart := func() {
+		if currentPart >= len(builders) {
+			return
+		}
+		closeWithOpenTags(currentPart)
+		part := strings.Trim(builders[currentPart].String(), "\n")
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	advancePart := func() bool {
+		flushCurrentPart()
+		currentPart++
+		visibleRunes = 0
+		return currentPart < maxParts
+	}
+	finishTruncated := func() ([]string, bool) {
+		if truncated {
+			ensurePrefix(currentPart)
+			builders[currentPart].WriteString(stdhtml.EscapeString("..."))
+		}
+		flushCurrentPart()
+		return parts, truncated
+	}
+
+	for {
+		switch tokenizer.Next() {
+		case xhtml.ErrorToken:
+			flushCurrentPart()
+			return parts, false
+		case xhtml.TextToken:
+			text := tokenizer.Token().Data
+			for _, r := range text {
+				if visibleRunes >= limits[currentPart] {
+					if currentPart == maxParts-1 {
+						return finishTruncated()
+					}
+					if !advancePart() {
+						return finishTruncated()
+					}
+				}
+				ensurePrefix(currentPart)
+				builders[currentPart].WriteString(stdhtml.EscapeString(string(r)))
+				visibleRunes++
+			}
+		case xhtml.StartTagToken:
+			token := tokenizer.Token()
+			ensurePrefix(currentPart)
+			builders[currentPart].WriteString(token.String())
+			if !isTelegramHTMLVoidTag(token.Data) {
+				openTags = append(openTags, telegramOpenTag{name: strings.ToLower(token.Data), start: token.String()})
+			}
+		case xhtml.EndTagToken:
+			token := tokenizer.Token()
+			ensurePrefix(currentPart)
+			builders[currentPart].WriteString(token.String())
+			tag := strings.ToLower(token.Data)
+			if len(openTags) > 0 && openTags[len(openTags)-1].name == tag {
+				openTags = openTags[:len(openTags)-1]
+				continue
+			}
+			for i := len(openTags) - 1; i >= 0; i-- {
+				if openTags[i].name == tag {
+					openTags = append(openTags[:i], openTags[i+1:]...)
+					break
+				}
+			}
+		case xhtml.SelfClosingTagToken:
+			ensurePrefix(currentPart)
+			builders[currentPart].WriteString(tokenizer.Token().String())
+		}
+	}
+}
+
+func truncateRunes(value string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(strings.TrimSpace(value))
+	if len(runes) <= max {
+		return string(runes)
+	}
+	if max <= 3 {
+		return string(runes[:max])
+	}
+	return strings.TrimSpace(string(runes[:max-3])) + "..."
+}
+
+func formatAttachmentSummary(attachments []string) string {
+	if len(attachments) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, maxAttachmentNamesShown+1)
+	for i, attachment := range attachments {
+		if i >= maxAttachmentNamesShown {
+			break
+		}
+		attachment = truncateRunes(strings.TrimSpace(attachment), maxAttachmentNameRunes)
+		if attachment != "" {
+			parts = append(parts, attachment)
+		}
+	}
+	if extra := len(attachments) - len(parts); extra > 0 {
+		parts = append(parts, fmt.Sprintf("+%d more", extra))
+	}
+	return truncateRunes(strings.Join(parts, ", "), maxAttachmentSummaryRunes)
 }
 
 func collapseTelegramHTMLLines(input string, maxLines int) (string, bool) {

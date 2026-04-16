@@ -188,6 +188,14 @@ func (b *Bot) AnswerCallbackQuery(ctx context.Context, callbackQueryID string, t
 	return b.call(ctx, "answerCallbackQuery", payload)
 }
 
+func (b *Bot) DeleteMessage(ctx context.Context, chatID int64, messageID int64) error {
+	payload := map[string]interface{}{
+		"chat_id":    chatID,
+		"message_id": messageID,
+	}
+	return b.call(ctx, "deleteMessage", payload)
+}
+
 func (b *Bot) sendMessage(ctx context.Context, chatID int64, text string, parseMode string, replyMarkup *InlineKeyboardMarkup) (Message, error) {
 	payload := map[string]interface{}{
 		"chat_id":                  chatID,

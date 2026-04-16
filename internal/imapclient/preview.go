@@ -100,14 +100,36 @@ func renderHTMLPreview(input string) (string, string) {
 }
 
 func buildPreview(plainParts []string, htmlParts []string) (string, string) {
+	plainPreview := cleanPlainText(strings.Join(plainParts, "\n\n"))
 	if len(htmlParts) > 0 {
 		preview, previewHTML := renderHTMLPreview(strings.Join(htmlParts, "\n\n"))
-		if preview != "" {
+		if shouldUseHTMLPreview(preview, plainPreview) {
 			return preview, previewHTML
 		}
 	}
-	preview := cleanPlainText(strings.Join(plainParts, "\n\n"))
-	return preview, stdhtml.EscapeString(preview)
+	return plainPreview, stdhtml.EscapeString(plainPreview)
+}
+
+func shouldUseHTMLPreview(htmlPreview string, plainPreview string) bool {
+	htmlPreview = normalizeWhitespace(htmlPreview)
+	plainPreview = normalizeWhitespace(plainPreview)
+	if htmlPreview == "" {
+		return false
+	}
+	if plainPreview == "" {
+		return true
+	}
+	htmlWords := len(strings.Fields(htmlPreview))
+	plainWords := len(strings.Fields(plainPreview))
+	htmlRunes := utf8.RuneCountInString(htmlPreview)
+	plainRunes := utf8.RuneCountInString(plainPreview)
+	if htmlWords <= 2 && plainWords >= 5 {
+		return false
+	}
+	if htmlWords <= 3 && plainWords >= htmlWords+6 && plainRunes > htmlRunes*2 {
+		return false
+	}
+	return true
 }
 
 func cleanPlainText(input string) string {

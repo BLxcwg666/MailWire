@@ -414,7 +414,7 @@ func (w *Watcher) fetchMail(c *client.Client, uid uint32) (Mail, error) {
 			switch strings.ToLower(contentType) {
 			case "text/html":
 				htmlParts = append(htmlParts, string(data))
-			default:
+			case "", "text/plain":
 				plainParts = append(plainParts, string(data))
 			}
 		case *gomail.AttachmentHeader:

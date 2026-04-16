@@ -21,6 +21,7 @@ func TestMailRefNotificationState(t *testing.T) {
 		MessageUID:  1,
 		MessageID:   "<1@test>",
 		ReplyToAddr: "reply@example.com",
+		Attachments: []string{"one.pdf", "two.png"},
 		FromAddr:    "from@example.com",
 		FromHeader:  "From Example <from@example.com>",
 		Subject:     "hello",
@@ -39,6 +40,9 @@ func TestMailRefNotificationState(t *testing.T) {
 	}
 	if ref.ReplyToAddr != "reply@example.com" {
 		t.Fatalf("ReplyToAddr = %q, want %q", ref.ReplyToAddr, "reply@example.com")
+	}
+	if len(ref.Attachments) != 2 || ref.Attachments[0] != "one.pdf" || ref.Attachments[1] != "two.png" {
+		t.Fatalf("Attachments = %#v", ref.Attachments)
 	}
 
 	notified, err := st.IsMailRefNotified(refID)
@@ -108,11 +112,47 @@ func TestOpenMigratesExistingMailRefSchema(t *testing.T) {
 		MessageUID:  2,
 		MessageID:   "<2@test>",
 		ReplyToAddr: "reply@example.com",
+		Attachments: []string{"one.pdf"},
 		FromAddr:    "from@example.com",
 		FromHeader:  "From Example <from@example.com>",
 		Subject:     "hello",
 		ReceivedAt:  time.Now(),
 	}); err != nil {
 		t.Fatalf("SaveMailRef() after migration: %v", err)
+	}
+}
+
+func TestExpandedTelegramMessageLifecycle(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer st.Close()
+
+	if err := st.SaveTelegramMessageRef(1, 100, 9); err != nil {
+		t.Fatalf("SaveTelegramMessageRef(): %v", err)
+	}
+	if err := st.SetExpandedTelegramMessage(1, 100, 101); err != nil {
+		t.Fatalf("SetExpandedTelegramMessage(): %v", err)
+	}
+	got, err := st.GetExpandedTelegramMessage(1, 100)
+	if err != nil {
+		t.Fatalf("GetExpandedTelegramMessage(): %v", err)
+	}
+	if got != 101 {
+		t.Fatalf("GetExpandedTelegramMessage() = %d, want 101", got)
+	}
+	if err := st.DeleteTelegramMessageRef(1, 101); err != nil {
+		t.Fatalf("DeleteTelegramMessageRef(): %v", err)
+	}
+	if err := st.ClearExpandedTelegramMessage(1, 100); err != nil {
+		t.Fatalf("ClearExpandedTelegramMessage(): %v", err)
+	}
+	got, err = st.GetExpandedTelegramMessage(1, 100)
+	if err != nil {
+		t.Fatalf("GetExpandedTelegramMessage(): %v", err)
+	}
+	if got != 0 {
+		t.Fatalf("GetExpandedTelegramMessage() = %d, want 0", got)
 	}
 }
