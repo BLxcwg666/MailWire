@@ -23,6 +23,17 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	// imapIOTimeout bounds every non-IDLE command (login, select, search,
+	// fetch). Without it a half-dead TCP connection makes those reads block
+	// forever. IDLE itself must run with no deadline, so it is toggled off
+	// around the idle command.
+	imapIOTimeout = 60 * time.Second
+	// idleShutdownGrace is how long we wait for a stopped IDLE to return before
+	// force-closing the socket to unblock it.
+	idleShutdownGrace = 5 * time.Second
+)
+
 type Mail struct {
 	UID         uint32
 	MessageID   string
@@ -91,6 +102,7 @@ func (w *Watcher) runSession(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	clientConn.Timeout = imapIOTimeout
 	defer clientConn.Logout() //nolint:errcheck
 
 	updates := make(chan client.Update, 32)
@@ -116,6 +128,10 @@ func (w *Watcher) runSession(ctx context.Context) error {
 	}
 
 	for {
+		// IDLE is a long-lived command: it must run without an I/O deadline,
+		// otherwise the client aborts it after imapIOTimeout.
+		clientConn.Timeout = 0
+
 		idleStop := make(chan struct{})
 		idleResult := make(chan error, 1)
 		go func() {
@@ -124,69 +140,74 @@ func (w *Watcher) runSession(ctx context.Context) error {
 
 		restartTimer := time.NewTimer(restartAfter)
 		shouldSync := false
-		idleFinished := false
+		idleReturned := false
 		var idleErr error
 
-		loopDone := false
-		for !loopDone {
+		stopped := false
+		stopIdle := func() {
+			if !stopped {
+				close(idleStop)
+				stopped = true
+			}
+		}
+
+		waiting := true
+		for waiting {
 			select {
 			case <-ctx.Done():
-				close(idleStop)
-				if !restartTimer.Stop() {
-					<-restartTimer.C
-				}
-				<-idleResult
+				stopIdle()
+				restartTimer.Stop()
+				// Bound the wait: on a dead connection idle would never return,
+				// which used to wedge shutdown (Ctrl+C did nothing).
+				w.awaitIdle(clientConn, idleResult)
 				return ctx.Err()
 			case update := <-updates:
-				if update == nil {
-					continue
-				}
-				shouldSync = shouldSync || isMailboxChange(update)
-				if shouldSync {
-					close(idleStop)
-					loopDone = true
+				if isMailboxChange(update) {
+					shouldSync = true
+					stopIdle()
+					waiting = false
 				}
 			case err := <-idleResult:
-				idleFinished = true
+				// idle returned on its own; this only happens on a connection
+				// error, since we close idleStop everywhere else.
+				idleReturned = true
 				idleErr = err
-				if !restartTimer.Stop() {
-					<-restartTimer.C
-				}
-				if err != nil {
-					return fmt.Errorf("imap idle failed: %w", err)
-				}
-				if shouldSync {
-					if err := w.syncNewMessages(ctx, clientConn); err != nil {
-						return err
-					}
-				}
-				loopDone = true
+				restartTimer.Stop()
+				waiting = false
 			case <-restartTimer.C:
-				close(idleStop)
-				loopDone = true
+				stopIdle()
+				waiting = false
 			}
 		}
+		restartTimer.Stop()
 
-		if !restartTimer.Stop() {
-			select {
-			case <-restartTimer.C:
-			default:
-			}
-		}
-
-		if !idleFinished {
-			idleErr = <-idleResult
-			idleFinished = true
+		if !idleReturned {
+			idleErr = w.awaitIdle(clientConn, idleResult)
 		}
 		if idleErr != nil {
 			return fmt.Errorf("imap idle failed: %w", idleErr)
 		}
 
+		// Restore the deadline for the fetch/search performed by the sync.
+		clientConn.Timeout = imapIOTimeout
 		if shouldSync {
 			if err := w.syncNewMessages(ctx, clientConn); err != nil {
 				return err
 			}
 		}
+	}
+}
+
+// awaitIdle collects the result of a stopped IDLE. If the idle goroutine does
+// not return within idleShutdownGrace (its read is stuck on a dead socket),
+// the connection is force-closed so the read fails and the goroutine exits.
+func (w *Watcher) awaitIdle(clientConn *client.Client, idleResult <-chan error) error {
+	select {
+	case err := <-idleResult:
+		return err
+	case <-time.After(idleShutdownGrace):
+		_ = clientConn.Terminate()
+		return <-idleResult
 	}
 }
 
