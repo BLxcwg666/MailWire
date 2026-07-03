@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -77,8 +78,35 @@ func New(token string, allowed []int64, logger *zap.Logger) *Bot {
 	return &Bot{
 		token:   token,
 		allowed: allowedSet,
-		client:  &http.Client{Timeout: 40 * time.Second},
+		client:  newHTTPClient(),
 		logger:  logger.Named("telegram"),
+	}
+}
+
+// newHTTPClient builds the Telegram API client. It forces IPv4: the Telegram
+// edge is reachable over IPv6, but some routes reset established connections
+// mid-stream ("read: connection reset by peer"). Happy-Eyeballs can't recover
+// from that because the initial handshake succeeds, so we pin IPv4 instead.
+func newHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch network {
+			case "tcp", "tcp6":
+				network = "tcp4"
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	return &http.Client{
+		Timeout:   40 * time.Second,
+		Transport: transport,
 	}
 }
 
