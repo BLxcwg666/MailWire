@@ -24,13 +24,13 @@ const (
 )
 
 const (
-	iconDebug = "DBG"
-	iconInfo  = "INF"
-	iconWarn  = "WRN"
-	iconError = "ERR"
-	iconFatal = "FTL"
-	iconOK    = "OK "
-	iconStart = "RUN"
+	iconDebug = "\u2699"
+	iconInfo  = "\u2139"
+	iconWarn  = "\u26a0"
+	iconError = "\u2716"
+	iconFatal = "\u2716"
+	iconOK    = "\u2714"
+	iconStart = "\u25d0"
 )
 
 const HintKey = "_pl"
