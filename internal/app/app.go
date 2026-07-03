@@ -34,6 +34,8 @@ const (
 	maxAttachmentSummaryRunes  = 200
 	maxAttachmentNameRunes     = 48
 	maxAttachmentNamesShown    = 3
+	telegramSendAttempts       = 3
+	telegramSendBackoff        = 2 * time.Second
 )
 
 type App struct {
@@ -494,14 +496,17 @@ func (a *App) handleIncomingMail(ctx context.Context, account string, chatID int
 	}
 
 	html, truncated := renderCollapsedMailNotificationHTML(account, mail.FromHeader, mail.FromAddr, mail.Subject, mail.PreviewHTML, mail.Attachments, previewCollapsedLines)
-	var sent telegram.Message
-	if truncated {
-		sent, err = a.bot.SendHTMLMessageWithButtonResult(ctx, chatID, html, "↓ More", fmt.Sprintf("%s%d", expandMailCallbackPrefix, refID))
-	} else {
-		sent, err = a.bot.SendHTMLMessageResult(ctx, chatID, html)
-	}
+	sent, err := a.deliverMailNotification(ctx, chatID, html, truncated, refID)
 	if err != nil {
-		return err
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return err
+		}
+		// A Telegram failure must not wedge the IMAP session: otherwise a network
+		// outage — or a single message Telegram keeps rejecting — makes the
+		// watcher tear down and re-fetch the same UID forever. Log and advance.
+		a.logger.Error("failed to deliver mail notification to telegram, skipping",
+			log.Error(err), log.Int64("chat_id", chatID), log.String("account", account), log.Uint32("uid", mail.UID))
+		return nil
 	}
 	if err := a.store.MarkMailRefNotified(refID); err != nil {
 		return err
@@ -510,6 +515,39 @@ func (a *App) handleIncomingMail(ctx context.Context, account string, chatID int
 		a.logger.Warn("failed to persist telegram message mapping", log.Error(err), log.Int64("chat_id", chatID), log.String("account", account))
 	}
 	return nil
+}
+
+// deliverMailNotification sends the notification to Telegram, retrying transient
+// failures with a short backoff. It returns the last error if every attempt fails.
+func (a *App) deliverMailNotification(ctx context.Context, chatID int64, html string, truncated bool, refID int64) (telegram.Message, error) {
+	send := func() (telegram.Message, error) {
+		if truncated {
+			return a.bot.SendHTMLMessageWithButtonResult(ctx, chatID, html, "↓ More", fmt.Sprintf("%s%d", expandMailCallbackPrefix, refID))
+		}
+		return a.bot.SendHTMLMessageResult(ctx, chatID, html)
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= telegramSendAttempts; attempt++ {
+		if attempt > 1 {
+			select {
+			case <-ctx.Done():
+				return telegram.Message{}, ctx.Err()
+			case <-time.After(time.Duration(attempt-1) * telegramSendBackoff):
+			}
+		}
+		sent, err := send()
+		if err == nil {
+			return sent, nil
+		}
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return telegram.Message{}, err
+		}
+		lastErr = err
+		a.logger.Warn("telegram send failed, retrying",
+			log.Error(err), log.Int64("chat_id", chatID), log.Int64("attempt", int64(attempt)))
+	}
+	return telegram.Message{}, lastErr
 }
 
 func (a *App) helpText() string {
