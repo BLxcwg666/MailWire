@@ -286,7 +286,10 @@ func (a *App) handleExpandMailCallback(ctx context.Context, chatID int64, messag
 		return err
 	}
 
-	return a.bot.EditHTMLMessageWithButton(ctx, chatID, messageID, parts[0], "↑ Less", fmt.Sprintf("%s%d", collapseMailCallbackPrefix, refID))
+	collapseCB := fmt.Sprintf("%s%d", collapseMailCallbackPrefix, refID)
+	return a.sendHTMLWithLengthFallback(parts[0], func(html string) error {
+		return a.bot.EditHTMLMessageWithButton(ctx, chatID, messageID, html, "↑ Less", collapseCB)
+	})
 }
 
 func (a *App) handleCollapseMailCallback(ctx context.Context, chatID int64, messageID int64, rawID string) error {
@@ -310,7 +313,9 @@ func (a *App) handleCollapseMailCallback(ctx context.Context, chatID int64, mess
 
 func (a *App) upsertExpandedMessage(ctx context.Context, chatID int64, primaryMessageID int64, refID int64, extraMessageID int64, html string) (int64, error) {
 	if extraMessageID > 0 {
-		if err := a.bot.EditHTMLMessage(ctx, chatID, extraMessageID, html); err == nil {
+		if err := a.sendHTMLWithLengthFallback(html, func(h string) error {
+			return a.bot.EditHTMLMessage(ctx, chatID, extraMessageID, h)
+		}); err == nil {
 			return extraMessageID, nil
 		}
 		if err := a.store.DeleteTelegramMessageRef(chatID, extraMessageID); err != nil {
@@ -322,7 +327,12 @@ func (a *App) upsertExpandedMessage(ctx context.Context, chatID int64, primaryMe
 		extraMessageID = 0
 	}
 
-	sent, err := a.bot.SendHTMLMessageResult(ctx, chatID, html)
+	var sent telegram.Message
+	err := a.sendHTMLWithLengthFallback(html, func(h string) error {
+		var e error
+		sent, e = a.bot.SendHTMLMessageResult(ctx, chatID, h)
+		return e
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -346,6 +356,42 @@ func (a *App) deleteExpandedMessage(ctx context.Context, chatID int64, primaryMe
 		return err
 	}
 	return a.store.ClearExpandedTelegramMessage(chatID, primaryMessageID)
+}
+
+// telegramLengthFallbackBudgets are the progressively smaller visible-rune
+// limits tried when Telegram rejects a message as too long. Shrinking the
+// visible text also drops trailing links, cutting the entity payload.
+var telegramLengthFallbackBudgets = []int{2400, 1600, 900, 400}
+
+func isTelegramTooLongError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToUpper(err.Error())
+	return strings.Contains(msg, "TOO_LONG") || strings.Contains(msg, "TOO LONG")
+}
+
+// sendHTMLWithLengthFallback runs op(html); if Telegram rejects it as too long
+// (MESSAGE_TOO_LONG or ENTITIES_TOO_LONG — the latter from oversized link
+// entities that never counted against the visible-rune budget), it re-truncates
+// to smaller budgets and retries so the expand never dead-ends on an error.
+func (a *App) sendHTMLWithLengthFallback(html string, op func(string) error) error {
+	err := op(html)
+	if !isTelegramTooLongError(err) {
+		return err
+	}
+	for _, budget := range telegramLengthFallbackBudgets {
+		truncated, _ := truncateTelegramHTMLVisibleRunes(html, budget)
+		if strings.TrimSpace(truncated) == "" {
+			continue
+		}
+		a.logger.Warn("telegram message too long, retrying with a shorter body", log.Error(err), log.Int64("visible_budget", int64(budget)))
+		err = op(truncated)
+		if !isTelegramTooLongError(err) {
+			return err
+		}
+	}
+	return err
 }
 
 func isIgnorableTelegramDeleteError(err error) bool {

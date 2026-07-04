@@ -21,6 +21,13 @@ var bareURLPattern = regexp.MustCompile(`https?://[^\s<>"']+`)
 // managers, click trackers) otherwise render as an unreadable wall of text.
 const maxPreviewURLRunes = 72
 
+// maxTelegramHrefRunes caps the URL kept in an <a href="…"> link. Telegram
+// bounds the total size of message entities, and a href does not count toward
+// the visible-rune budget, so a handful of long tracking URLs blow the entity
+// limit (ENTITIES_TOO_LONG) even when the visible text is small. Beyond this we
+// drop the link and keep the visible text as plain text.
+const maxTelegramHrefRunes = 300
+
 func stripHTML(input string) string {
 	text, _ := renderHTMLPreview(input)
 	return text
@@ -503,6 +510,14 @@ func renderPreviewItems(items []previewItem) (string, string) {
 			pendingSpace = pendingSpace || item.leadingSpace || item.trailingSpace
 			continue
 		}
+		// Collapse a long bare URL used as visible text (Telegram would otherwise
+		// auto-link it into a large entity), and drop an overlong href so its URL
+		// does not count against the entity budget.
+		text = shortenLongURLs(text, maxPreviewURLRunes)
+		href := item.href
+		if utf8.RuneCountInString(href) > maxTelegramHrefRunes {
+			href = ""
+		}
 
 		if started {
 			switch {
@@ -519,9 +534,9 @@ func renderPreviewItems(items []previewItem) (string, string) {
 		}
 
 		plainBuilder.WriteString(text)
-		if item.href != "" {
+		if href != "" {
 			htmlBuilder.WriteString(`<a href="`)
-			htmlBuilder.WriteString(stdhtml.EscapeString(item.href))
+			htmlBuilder.WriteString(stdhtml.EscapeString(href))
 			htmlBuilder.WriteString(`">`)
 			htmlBuilder.WriteString(stdhtml.EscapeString(text))
 			htmlBuilder.WriteString(`</a>`)

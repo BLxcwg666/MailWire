@@ -1,9 +1,67 @@
 package app
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"go.uber.org/zap"
 )
+
+func TestIsTelegramTooLongError(t *testing.T) {
+	cases := map[string]bool{
+		"telegram sendMessage failed: Bad Request: MESSAGE_TOO_LONG": true,
+		"telegram editMessageText failed: ENTITIES_TOO_LONG":         true,
+		"Bad Request: message is too long":                           true,
+		"telegram sendMessage failed: Bad Request: chat not found":   false,
+		"": false,
+	}
+	for msg, want := range cases {
+		var err error
+		if msg != "" {
+			err = fmt.Errorf("%s", msg)
+		}
+		if got := isTelegramTooLongError(err); got != want {
+			t.Fatalf("isTelegramTooLongError(%q) = %v, want %v", msg, got, want)
+		}
+	}
+}
+
+func TestSendHTMLWithLengthFallbackRetries(t *testing.T) {
+	app := &App{logger: zap.NewNop()}
+	longHTML := strings.Repeat("word ", 800) // ~3999 visible runes
+
+	var attempts []int
+	err := app.sendHTMLWithLengthFallback(longHTML, func(html string) error {
+		visible := telegramHTMLVisibleRuneCount(html)
+		attempts = append(attempts, visible)
+		if visible > 1000 {
+			return fmt.Errorf("Bad Request: MESSAGE_TOO_LONG")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("sendHTMLWithLengthFallback() error = %v, want nil after re-truncation", err)
+	}
+	if len(attempts) < 2 {
+		t.Fatalf("expected retries, got attempts = %v", attempts)
+	}
+	if last := attempts[len(attempts)-1]; last > 1000 {
+		t.Fatalf("final attempt still too long: %d visible runes", last)
+	}
+}
+
+func TestSendHTMLWithLengthFallbackPassesThroughOtherErrors(t *testing.T) {
+	app := &App{logger: zap.NewNop()}
+	calls := 0
+	err := app.sendHTMLWithLengthFallback("hello", func(string) error {
+		calls++
+		return fmt.Errorf("Bad Request: chat not found")
+	})
+	if err == nil || calls != 1 {
+		t.Fatalf("expected a single non-retried failure, got err=%v calls=%d", err, calls)
+	}
+}
 
 func TestFormatSenderParts(t *testing.T) {
 	tests := []struct {

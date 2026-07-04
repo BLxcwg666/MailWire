@@ -76,6 +76,26 @@ func TestStripHTMLHandlesNestedAnchors(t *testing.T) {
 	}
 }
 
+func TestStripHTMLDropsOverlongHref(t *testing.T) {
+	// A tracking href longer than the cap must be dropped (it does not count
+	// against the visible-rune budget and would otherwise blow Telegram's entity
+	// limit), while the visible label survives as plain text.
+	longURL := "https://c.gle/" + strings.Repeat("A", 400)
+	_, gotHTML := renderHTMLPreview(`<p><a href="` + longURL + `">Get started now</a></p>`)
+	if strings.Contains(gotHTML, "<a ") {
+		t.Fatalf("expected overlong href to be dropped, got %q", gotHTML)
+	}
+	if !strings.Contains(gotHTML, "Get started now") {
+		t.Fatalf("expected visible label to survive, got %q", gotHTML)
+	}
+
+	// A normal-length href is kept.
+	_, keptHTML := renderHTMLPreview(`<p><a href="https://example.com/x">Link</a></p>`)
+	if !strings.Contains(keptHTML, `<a href="https://example.com/x">`) {
+		t.Fatalf("expected short href to be kept, got %q", keptHTML)
+	}
+}
+
 func TestStripHTMLKeepsFontSizeZeroWrappers(t *testing.T) {
 	// font-size:0 is a spacing hack, not a hide: children reset the size, so the
 	// content must survive.
