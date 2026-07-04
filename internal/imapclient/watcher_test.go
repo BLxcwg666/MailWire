@@ -43,6 +43,25 @@ func TestStripHTMLSkipsHiddenSubtrees(t *testing.T) {
 	}
 }
 
+func TestStripHTMLExtractsBodyAfterVoidHeadTags(t *testing.T) {
+	// <meta>/<link> are void (no end tag). A previous bug treated them as the
+	// start of a skipped subtree, so the skip state never cleared and the entire
+	// body was dropped — HTML-only mail (no text/plain part) arrived with an
+	// empty body. Guard the full <head> + void-tag shape seen in real mail.
+	html := `<!DOCTYPE html><html><head>` +
+		`<meta charset="utf-8">` +
+		`<meta name="viewport" content="width=device-width">` +
+		`<link rel="preconnect" href="https://fonts.example">` +
+		`<style>.x{color:red}</style>` +
+		`<title>ignored</title></head>` +
+		`<body><p>Your one time code is below.</p><p>LD0RVM</p></body></html>`
+	got := stripHTML(html)
+	want := "Your one time code is below.\n\nLD0RVM"
+	if got != want {
+		t.Fatalf("stripHTML() = %q, want %q", got, want)
+	}
+}
+
 func TestStripHTMLHandlesNestedAnchors(t *testing.T) {
 	// Nested <a> tags used to panic: the link stack stored strings.Builder by
 	// value, so append copied a written-to Builder when the stack grew, and the
