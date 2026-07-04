@@ -23,6 +23,75 @@ func TestStripHTMLSkipsHiddenTagsAndDuplicateURLs(t *testing.T) {
 	}
 }
 
+func TestStripHTMLSkipsHiddenSubtrees(t *testing.T) {
+	cases := map[string]string{
+		"display none":     `<div style="display:none">Preheader junk</div><p>Real body</p>`,
+		"visibility":       `<span style="visibility:hidden">hidden</span><p>Real body</p>`,
+		"hidden attribute": `<div hidden>hidden</div><p>Real body</p>`,
+		"mso-hide":         `<div style="mso-hide:all">hidden</div><p>Real body</p>`,
+		"preheader clip":   `<div style="max-height:0;overflow:hidden">hidden</div><p>Real body</p>`,
+		"nested inside hidden": `<div style="display:none">Welcome to Firebase` +
+			`<a href="https://c.gle/AOPyDKTv86l7AJx3rFiTFqbW">https://c.gle/AOPyDKTv86l7AJx3rFiTFqbW</a></div><p>Real body</p>`,
+	}
+	for name, html := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := stripHTML(html)
+			if got != "Real body" {
+				t.Fatalf("stripHTML() = %q, want %q", got, "Real body")
+			}
+		})
+	}
+}
+
+func TestStripHTMLHandlesNestedAnchors(t *testing.T) {
+	// Nested <a> tags used to panic: the link stack stored strings.Builder by
+	// value, so append copied a written-to Builder when the stack grew, and the
+	// next write tripped its copy check. Real Google mail nests anchors, which is
+	// what surfaced this. Must render without panicking.
+	html := `<p><a href="https://a.example/1">Alpha<a href="https://b.example/2">Beta</a>Gamma</a></p>`
+	got := stripHTML(html)
+	for _, want := range []string{"Alpha", "Beta", "Gamma"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("stripHTML() = %q, want it to contain %q", got, want)
+		}
+	}
+}
+
+func TestStripHTMLKeepsFontSizeZeroWrappers(t *testing.T) {
+	// font-size:0 is a spacing hack, not a hide: children reset the size, so the
+	// content must survive.
+	html := `<div style="font-size:0"><span style="font-size:14px">Visible text</span></div>`
+	got := stripHTML(html)
+	if got != "Visible text" {
+		t.Fatalf("stripHTML() = %q, want %q", got, "Visible text")
+	}
+}
+
+func TestCleanPlainTextShortensLongTrackingURLs(t *testing.T) {
+	longURL := "https://c.gle/AOPyDKTv86l7AJx3rFiTFqbW-9LYmBzlmkAhnPiW0q4ClpTffLADGHs0yHAiOL20HYHvOVR0x9mBSH6bx"
+
+	// Inline within prose.
+	if got, want := cleanPlainText("Welcome "+longURL+" done"), "Welcome https://c.gle/… done"; got != want {
+		t.Fatalf("inline: cleanPlainText() = %q, want %q", got, want)
+	}
+
+	// Standalone line, as seen in real marketing mail (blank-line separated).
+	input := "Welcome to Firebase\n\n" + longURL + "\n\nHi there"
+	want := "Welcome to Firebase\n\nhttps://c.gle/…\n\nHi there"
+	if got := cleanPlainText(input); got != want {
+		t.Fatalf("standalone: cleanPlainText() = %q, want %q", got, want)
+	}
+}
+
+func TestCleanPlainTextKeepsShortURLs(t *testing.T) {
+	input := "See https://example.com/path?q=1 for details."
+	got := cleanPlainText(input)
+	want := "See https://example.com/path?q=1 for details."
+	if got != want {
+		t.Fatalf("cleanPlainText() = %q, want %q", got, want)
+	}
+}
+
 func TestBuildPreviewPrefersHTMLWhenAvailable(t *testing.T) {
 	plain := []string{"Click here: <https://example.com/very/long\npath?q=1>"}
 	html := []string{`<p><a href="https://example.com/very/long/path?q=1">点这里</a> 查看详情</p>`}

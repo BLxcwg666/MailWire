@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -13,16 +14,42 @@ import (
 
 var plainURLContinuationPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9./?#[\]@!$&'()*+,;=%:_~-]*$`)
 
+var bareURLPattern = regexp.MustCompile(`https?://[^\s<>"']+`)
+
+// maxPreviewURLRunes is the length past which a bare URL in plain text is
+// collapsed to scheme://host/… — long redirect/tracking links (c.gle, list
+// managers, click trackers) otherwise render as an unreadable wall of text.
+const maxPreviewURLRunes = 72
+
 func stripHTML(input string) string {
 	text, _ := renderHTMLPreview(input)
 	return text
 }
 
-func renderHTMLPreview(input string) (string, string) {
+func renderHTMLPreview(input string) (previewText string, previewHTML string) {
+	// Defense in depth: email HTML is untrusted and endlessly malformed. A panic
+	// here would otherwise crash the whole process (an unrecovered panic in the
+	// watcher goroutine takes down main), so degrade to plain text instead.
+	defer func() {
+		if r := recover(); r != nil {
+			fallback := normalizeWhitespace(stdhtml.UnescapeString(input))
+			previewText, previewHTML = fallback, stdhtml.EscapeString(fallback)
+		}
+	}()
+
 	tokenizer := xhtml.NewTokenizer(strings.NewReader(input))
-	var linkStack []htmlLink
-	skipDepth := 0
+	// Pointers, not values: htmlLink holds a strings.Builder, which must never be
+	// copied. A []htmlLink would copy the Builder when append grows the slice
+	// (e.g. on nested <a> tags), panicking on the next write.
+	var linkStack []*htmlLink
 	items := make([]previewItem, 0, 64)
+
+	// depth is the current element nesting level. skipFromDepth marks the depth
+	// at which an ignored subtree (script/style/head or a hidden element such as
+	// an email preheader) started; -1 means we are not skipping. Tracking depth
+	// lets us drop the whole hidden subtree, not just its direct text.
+	depth := 0
+	skipFromDepth := -1
 
 	for {
 		switch tokenizer.Next() {
@@ -33,7 +60,7 @@ func renderHTMLPreview(input string) (string, string) {
 			fallback := normalizeWhitespace(stdhtml.UnescapeString(input))
 			return fallback, stdhtml.EscapeString(fallback)
 		case xhtml.TextToken:
-			if skipDepth > 0 {
+			if skipFromDepth >= 0 {
 				continue
 			}
 			text := stdhtml.UnescapeString(tokenizer.Token().Data)
@@ -45,14 +72,20 @@ func renderHTMLPreview(input string) (string, string) {
 		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
 			token := tokenizer.Token()
 			tag := strings.ToLower(token.Data)
+			void := token.Type == xhtml.SelfClosingTagToken || isVoidHTMLElement(tag)
 
-			if shouldSkipHTMLTag(tag) {
-				if token.Type == xhtml.StartTagToken {
-					skipDepth++
+			if skipFromDepth >= 0 {
+				if !void {
+					depth++
 				}
 				continue
 			}
-			if skipDepth > 0 {
+
+			if shouldSkipHTMLTag(tag) || isHiddenHTMLElement(token) {
+				if !void {
+					skipFromDepth = depth
+					depth++
+				}
 				continue
 			}
 
@@ -66,20 +99,26 @@ func renderHTMLPreview(input string) (string, string) {
 				items = appendPreviewBreak(items)
 			}
 
-			if tag == "a" {
-				linkStack = append(linkStack, htmlLink{href: extractHTMLLink(token)})
+			if tag == "a" && !void {
+				linkStack = append(linkStack, &htmlLink{href: extractHTMLLink(token)})
+			}
+
+			if !void {
+				depth++
 			}
 		case xhtml.EndTagToken:
 			token := tokenizer.Token()
 			tag := strings.ToLower(token.Data)
-
-			if shouldSkipHTMLTag(tag) {
-				if skipDepth > 0 {
-					skipDepth--
-				}
-				continue
+			if isVoidHTMLElement(tag) {
+				continue // stray end tag for a void element carries no depth
 			}
-			if skipDepth > 0 {
+			if depth > 0 {
+				depth--
+			}
+			if skipFromDepth >= 0 {
+				if depth <= skipFromDepth {
+					skipFromDepth = -1
+				}
 				continue
 			}
 
@@ -144,7 +183,37 @@ func cleanPlainText(input string) string {
 	input = stripInvisiblePreviewChars(input)
 	input = unfoldPlainTextURLs(input)
 	input = unwrapAngleWrappedURLs(input)
+	input = shortenLongURLs(input, maxPreviewURLRunes)
 	return normalizeWhitespace(input)
+}
+
+// shortenLongURLs collapses overlong bare URLs to scheme://host/… while leaving
+// short, human-meaningful links intact. Trailing sentence punctuation is kept
+// outside the URL so surrounding prose is not mangled.
+func shortenLongURLs(input string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return input
+	}
+	return bareURLPattern.ReplaceAllStringFunc(input, func(match string) string {
+		trailing := ""
+		for len(match) > 0 {
+			last := match[len(match)-1]
+			if strings.IndexByte(").,;!?", last) >= 0 {
+				trailing = string(last) + trailing
+				match = match[:len(match)-1]
+				continue
+			}
+			break
+		}
+		if utf8.RuneCountInString(match) <= maxRunes {
+			return match + trailing
+		}
+		parsed, err := url.Parse(match)
+		if err != nil || parsed.Host == "" {
+			return match + trailing
+		}
+		return parsed.Scheme + "://" + parsed.Host + "/…" + trailing
+	})
 }
 
 func summarize(input string, max int) string {
@@ -531,6 +600,82 @@ func shouldSkipHTMLTag(tag string) bool {
 	default:
 		return false
 	}
+}
+
+func isVoidHTMLElement(tag string) bool {
+	switch tag {
+	case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr":
+		return true
+	default:
+		return false
+	}
+}
+
+// isHiddenHTMLElement reports whether an element is visually hidden and so its
+// whole subtree should be dropped from the preview. This is what strips email
+// preheaders and the invisible tracking blocks that otherwise leak into the
+// text as walls of raw URLs.
+func isHiddenHTMLElement(token xhtml.Token) bool {
+	for _, attr := range token.Attr {
+		switch strings.ToLower(attr.Key) {
+		case "hidden":
+			return true
+		case "style":
+			if styleHidesContent(attr.Val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func styleHidesContent(style string) bool {
+	decls := make(map[string]string, 8)
+	for _, decl := range strings.Split(strings.ToLower(style), ";") {
+		prop, value, ok := strings.Cut(decl, ":")
+		if !ok {
+			continue
+		}
+		decls[strings.TrimSpace(prop)] = strings.TrimSpace(value)
+	}
+	if decls["display"] == "none" {
+		return true
+	}
+	switch decls["visibility"] {
+	case "hidden", "collapse":
+		return true
+	}
+	if decls["mso-hide"] == "all" {
+		return true
+	}
+	// A zero max-height with clipped overflow is the classic preheader trick.
+	// font-size:0 is deliberately *not* treated as hidden: it is also a common
+	// inline-block spacing hack on wrappers whose children reset the size.
+	if isZeroCSSLength(decls["max-height"]) {
+		switch decls["overflow"] {
+		case "hidden", "clip":
+			return true
+		}
+		if decls["overflow-y"] == "hidden" {
+			return true
+		}
+	}
+	return false
+}
+
+func isZeroCSSLength(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	for _, unit := range []string{"px", "pt", "em", "rem", "ex", "vh", "vw", "%"} {
+		if strings.HasSuffix(value, unit) {
+			value = strings.TrimSpace(strings.TrimSuffix(value, unit))
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(value, 64)
+	return err == nil && f == 0
 }
 
 func isHTMLBlockTag(tag string) bool {
